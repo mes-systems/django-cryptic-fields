@@ -122,10 +122,12 @@ backends with newly configured ones; clearing a pool does not revoke a
 token. The child of a fork starts a new pool.
 
 **Not included:** AppRole login, renewal, active-node redirects, mTLS,
-derived keys, rewrap tools, or ORM adoption. To run the live integration
-test (a local opt-in, not part of GitHub CI), set `DCF_TEST_VAULT_BINARY` to a trusted local Vault executable and
-run the unittest command above. It starts and tears down its own TLS
-loopback server with temporary secrets; it never uses an existing Vault.
+derived keys, rewrap tools, or ORM adoption.
+
+The Vault integration workflow runs the installed-wheel Transit test on a
+disposable TLS loopback server. Local unittest discovery still skips this
+case unless `DCF_TEST_VAULT_BINARY` points to a trusted local Vault executable.
+The test uses temporary credentials and never connects to an existing Vault.
 
 ## License
 

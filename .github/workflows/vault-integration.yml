@@ -1,0 +1,62 @@
+name: Vault integration
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  vault-transit:
+    name: Vault Transit TLS (installed wheel)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Fetch and verify the official Vault release
+        env:
+          VAULT_VERSION: '2.2.3'
+          # HashiCorp's vault_2.2.3_SHA256SUMS, pinned here independently of the download.
+          VAULT_ZIP_SHA256: '20510e55f84c231b78d216539fa0fc8e0116ce1e67ddd6b0f6d57eb730fc3216'
+        run: |
+          set -u
+          directory="$RUNNER_TEMP/dcf-vault"
+          mkdir -m 700 "$directory"
+          cd "$directory"
+          archive="vault_${VAULT_VERSION}_linux_amd64.zip"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --connect-timeout 15 --max-time 120 --retry 2 --retry-max-time 150 \
+            "https://releases.hashicorp.com/vault/$VAULT_VERSION/$archive" -o "$archive"
+          printf '%s  %s\n' "$VAULT_ZIP_SHA256" "$archive" | sha256sum --check --strict
+          unzip -q "$archive" vault
+      - name: Build and install the wheel with the Vault extra
+        run: |
+          set -u
+          wheels="$RUNNER_TEMP/dcf-vault-wheels"
+          python -m pip wheel --no-deps --wheel-dir "$wheels" .
+          python -m venv "$RUNNER_TEMP/dcf-vault-installed"
+          installed="$RUNNER_TEMP/dcf-vault-installed/bin/python"
+          set -- "$wheels/"*.whl
+          test "$#" -eq 1
+          test -f "$1"
+          "$installed" -m pip install --only-binary=cryptography "$1[vault]"
+          "$installed" -m pip check
+      - name: Require a live loopback TLS test
+        env:
+          DCF_TEST_VAULT_BINARY: ${{ runner.temp }}/dcf-vault/vault
+        run: |
+          set -u
+          test -x "$DCF_TEST_VAULT_BINARY"
+          timeout --kill-after=5s 90s "$RUNNER_TEMP/dcf-vault-installed/bin/python" \
+            -I "$GITHUB_WORKSPACE/tests/test_vault_live.py"

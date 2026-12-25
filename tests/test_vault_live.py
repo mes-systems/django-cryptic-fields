@@ -1,4 +1,4 @@
-"""Opt-in integration using a new TLS dev server only; never targets an existing Vault."""
+"""Live TLS fixture. Discovery is opt-in; running this file directly requires a pass."""
 
 import os
 import secrets
@@ -11,6 +11,16 @@ from pathlib import Path
 
 from django_cryptic_fields import BackendRegistry, BackendUnavailableError
 from django_cryptic_fields.vault import VaultProfile, VaultTransitBackend, close_vault_clients
+
+
+def _stop(server: subprocess.Popen) -> None:
+    if server.poll() is None:
+        server.terminate()
+        try:
+            server.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait(timeout=3)
 
 
 class DisposableVaultTests(unittest.TestCase):
@@ -37,6 +47,8 @@ class DisposableVaultTests(unittest.TestCase):
                     f"-dev-listen-address={listen}",
                 ],
                 env={"HOME": tmp, "PATH": os.defpath, "VAULT_DEV_ROOT_TOKEN_ID": root},
+                cwd=tmp,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             ) as server:
@@ -44,14 +56,18 @@ class DisposableVaultTests(unittest.TestCase):
                     admin.trust_env = False
                     ca = str(Path(tmp) / "vault-ca.pem")
                     admin.verify = ca
-                    admin.headers["X-Vault-Token"] = root
-                    for _ in range(150):
+                    deadline = time.monotonic() + 15
+                    while time.monotonic() < deadline:
                         if server.poll() is not None:
                             self.fail("disposable Vault exited during startup")
                         if Path(ca).is_file():
                             try:
                                 if (
-                                    admin.get(origin + "/v1/sys/health", timeout=1).status_code
+                                    admin.get(
+                                        origin + "/v1/sys/health",
+                                        timeout=0.5,
+                                        allow_redirects=False,
+                                    ).status_code
                                     == 200
                                 ):
                                     break
@@ -60,9 +76,12 @@ class DisposableVaultTests(unittest.TestCase):
                         time.sleep(0.1)
                     else:
                         self.fail("disposable Vault was not ready")
+                    admin.headers["X-Vault-Token"] = root
 
                     def setup(path, **body):
-                        result = admin.post(origin + "/v1/" + path, json=body, timeout=3)
+                        result = admin.post(
+                            origin + "/v1/" + path, json=body, timeout=3, allow_redirects=False
+                        )
                         self.assertIn(
                             result.status_code, (200, 204), msg="Vault fixture setup failed"
                         )
@@ -90,12 +109,18 @@ path "transit/decrypt/invoices" { capabilities = ["update"] }
                     self.assertEqual(backend.decrypt(before), value)
                     self.assertEqual(backend.decrypt(backend.encrypt(b"")), b"")
                     setup("transit/keys/invoices/rotate")
-                    self.assertTrue(backend.encrypt(value).startswith(b"vault:v2:"))
+                    after = backend.encrypt(value)
+                    self.assertTrue(after.startswith(b"vault:v2:"))
+                    self.assertEqual(backend.decrypt(after), value)
                     self.assertEqual(backend.decrypt(before), value)
                     with self.assertRaises(BackendUnavailableError):
                         VaultTransitBackend(profile, key="nonexistent").encrypt(value)
                     self.assertEqual(
-                        admin.get(origin + "/v1/transit/keys/nonexistent", timeout=3).status_code,
+                        admin.get(
+                            origin + "/v1/transit/keys/nonexistent",
+                            timeout=3,
+                            allow_redirects=False,
+                        ).status_code,
                         404,
                     )
                     with self.assertRaises(BackendUnavailableError):
@@ -103,9 +128,19 @@ path "transit/decrypt/invoices" { capabilities = ["update"] }
                             VaultProfile(address=origin, token=token), key="invoices"
                         ).encrypt(value)
                 finally:
-                    close_vault_clients()
-                    server.terminate()
                     try:
-                        server.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        server.kill()
+                        close_vault_clients()
+                    finally:
+                        _stop(server)
+
+
+if __name__ == "__main__":
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(DisposableVaultTests)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if (
+        not result.testsRun
+        or not result.wasSuccessful()
+        or result.skipped
+        or result.expectedFailures
+    ):
+        raise SystemExit("Required live Vault tests did not all pass.")
