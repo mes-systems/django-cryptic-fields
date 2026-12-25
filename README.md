@@ -8,14 +8,15 @@
 
 An unpublished, early encryption-backend foundation for Django applications.
 This slice provides explicit named backend routing and standard Fernet
-encryption for bytes. It does not provide Django model fields, an automatic
-storage format, key rotation, a Vault integration, or a migration engine yet.
+encryption for bytes, plus an optional static-token Vault Transit backend.
+It does not provide Django model fields, an automatic storage format, key
+rotation tooling, or a migration engine yet.
 
 ## Local development
 
 From a checkout, activate a virtual environment with pip 25.1+ and run:
 
-    python -m pip install --group quality .
+    python -m pip install --group quality '.[vault]'
     ruff check src tests
     ruff format --check src tests
     ty check --error-on-warning src tests
@@ -27,7 +28,7 @@ Django 5.2 (Python 3.10–3.14, requiring 5.2.8+ on 3.14), Django 6.0
 (3.12–3.14), and Django 6.1 (3.12–3.15, requiring 6.1.3+ on 3.15).
 Python 3.10 is a legacy compatibility check, not an upstream security
 maintenance promise. These checks cover installation and this bytes API,
-not Django ORM, database, Vault, or production compatibility. See
+not Django ORM, database, all Vault versions, or production compatibility. See
 [Django's Python compatibility](https://docs.djangoproject.com/en/dev/faq/install/#what-python-version-can-i-use-with-django).
 
 ## Bytes API
@@ -63,6 +64,68 @@ The local adapter depends on cryptography, never connects to Vault, and
 does not require Django settings at import time. Do not point it at
 existing encrypted database columns until explicit format compatibility,
 key inventory, backups, and your migration plan are verified.
+
+## Vault Transit (optional)
+
+Install the `vault` extra. Configure your Vault administrator to provision a
+non-derived symmetric Transit key before use. Give the application's token
+only **update** on `<mount>/encrypt/<key>` and `<mount>/decrypt/<key>`,
+not **create** or key administration. With create rights, Vault can create
+a missing key during encryption. Keep the token and its Vault scope in your
+secret manager; neither is inferred from the machine. For example, with
+`app_secrets` supplied by your deployment:
+
+    from django_cryptic_fields import BackendRegistry
+    from django_cryptic_fields.vault import VaultProfile, VaultTransitBackend
+
+    profile = VaultProfile(address="https://vault.example.org:8200",
+                           token=app_secrets.vault_token,
+                           ca_bundle="/etc/service/vault-ca.pem")
+    stored = BackendRegistry({"vault": VaultTransitBackend(profile, key="invoices")},
+                             default="vault")
+    value = stored.encrypt(b"example")
+    assert stored.decrypt(value) == b"example"
+
+The bytes are native `vault:vN:…` ciphertext (default key template), not a
+DCF envelope. Select the backend, mount, namespace and key from trusted
+configuration; never from an input value. This backend passes bytes via
+standard Base64 to the [Transit API](https://developer.hashicorp.com/vault/api-docs/secret/transit)
+using [hvac](https://python-hvac.org/en/stable/usage/secrets_engines/transit.html).
+It does not fetch key material. Ciphertexts remain readable across an
+administrator's native rotation only while Vault permits those key versions.
+Plan backup, restore and version retention before storing durable values.
+
+**Connections.** Supply an HTTPS origin (no path or trailing slash); TLS
+verification is mandatory. The default uses the Requests trust bundle.
+For private PKI, pass the absolute path to the CA bundle. Direct requests
+only: no ambient proxy credentials, client certificates, or redirects.
+Point to a serving endpoint, not a standby that sends 307. The configurable
+`timeout` applies to connect and read inactivity, not end-to-end wall time.
+No automatic retries, alternate backends, key lookup, or writes on failure.
+A malformed token format raises `InvalidCiphertextError`. A refusal from
+Vault is not assumed to be data corruption: failed permissions, TLS,
+unexpected responses, and malformed remote data raise `BackendUnavailableError`;
+selected availability errors raise its subclass `RetryableTransportError`.
+
+Profiles with the same address, namespace, token, CA and timeout share a
+process-local pool across backend instances and keys. No connections or
+optional packages are needed at construction. Each active request borrows
+its own session. The process caps a profile at eight sessions total (idle,
+active, opening, or closing). When busy, it fails immediately with a
+`RetryableTransportError` without attempting another connection. There can
+be at most 32 retained profiles per process; exceeding this fixed budget
+raises `ConfigurationError`. Use stable profiles, not one per request, and
+close unused ones. On shutdown or credential
+rotation call `close_vault_clients(profile)` (from the same module): idle
+sessions are closed and in-flight sessions retire on return. Replace old
+backends with newly configured ones; clearing a pool does not revoke a
+token. The child of a fork starts a new pool.
+
+**Not included:** AppRole login, renewal, active-node redirects, mTLS,
+derived keys, rewrap tools, or ORM adoption. To run the live integration
+test (a local opt-in, not part of GitHub CI), set `DCF_TEST_VAULT_BINARY` to a trusted local Vault executable and
+run the unittest command above. It starts and tears down its own TLS
+loopback server with temporary secrets; it never uses an existing Vault.
 
 ## License
 

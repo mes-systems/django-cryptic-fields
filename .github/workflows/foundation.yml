@@ -75,5 +75,15 @@ jobs:
           "$RUNNER_TEMP/dcf-installed/bin/python" -m pip install --only-binary=cryptography "$RUNNER_TEMP/distributions/"*.whl
           "$RUNNER_TEMP/dcf-installed/bin/python" -m pip check
           "$RUNNER_TEMP/dcf-installed/bin/python" -I -m unittest discover -s tests -v
-      - name: Type-check package and tests
+      - name: Verify the base wheel does not install hvac
+        run: |
+          "$RUNNER_TEMP/dcf-installed/bin/python" -I -c "from importlib.util import find_spec; assert find_spec('hvac') is None"
+      - name: Exercise the Vault extra from the same wheel
+        run: |
+          set -eu
+          set -- "$RUNNER_TEMP/distributions/"*.whl
+          "$RUNNER_TEMP/dcf-installed/bin/python" -m pip install "$1[vault]"
+          "$RUNNER_TEMP/dcf-installed/bin/python" -m pip check
+          "$RUNNER_TEMP/dcf-installed/bin/python" -I -m unittest discover -s tests -v
+      - name: Type-check package and tests including optional integration
         run: ty check --error-on-warning --python "$RUNNER_TEMP/dcf-installed/bin/python" src tests
