@@ -7,9 +7,12 @@ storage format, key rotation, a Vault integration, or a migration engine yet.
 
 ## Local development
 
-From a checkout, install into a virtual environment and run:
+From a checkout, activate a virtual environment with pip 25.1+ and run:
 
-    python -m pip install .
+    python -m pip install --group quality .
+    ruff check src tests
+    ruff format --check src tests
+    ty check --error-on-warning src tests
     python -I -m unittest discover -s tests -v
 
 Use the latest Django patch and a Python version still maintained upstream

@@ -61,7 +61,7 @@ class BackendRegistryTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigurationError, "^The default backend"):
             BackendRegistry({"primary": backend()}, default="missing")
         with self.assertRaisesRegex(ConfigurationError, "^Every backend"):
-            BackendRegistry({"primary": object()}, default="primary")
+            BackendRegistry({"primary": object()}, default="primary")  # ty: ignore[invalid-argument-type]
         registry = BackendRegistry({"primary": backend()}, default="primary")
         with self.assertRaisesRegex(
             ConfigurationError, "^The requested backend is not configured.$"
@@ -72,9 +72,9 @@ class BackendRegistryTests(unittest.TestCase):
         registry = BackendRegistry({"primary": backend()}, default="primary")
         for value in (None, "sensitive-str", bytearray(b"secret"), memoryview(b"secret")):
             with self.subTest(type=type(value)), self.assertRaises(TypeError):
-                registry.encrypt(value)
+                registry.encrypt(value)  # ty: ignore[invalid-argument-type]
             with self.subTest(type=type(value)), self.assertRaises(TypeError):
-                registry.decrypt(value)
+                registry.decrypt(value)  # ty: ignore[invalid-argument-type]
 
     def test_plain_import_needs_no_optional_integration_or_django_settings(self):
         subprocess.run(

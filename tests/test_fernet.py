@@ -57,13 +57,13 @@ class FernetBackendTests(unittest.TestCase):
                 self.subTest(type=type(key)),
                 self.assertRaisesRegex(ConfigurationError, r"^Invalid Fernet key configuration\.$"),
             ):
-                FernetBackend(key)
+                FernetBackend(key)  # ty: ignore[invalid-argument-type]
 
     def test_direct_adapter_api_rejects_text(self):
         with self.assertRaisesRegex(TypeError, "^Plaintext must be bytes.$"):
-            self.adapter.encrypt("not-bytes")
+            self.adapter.encrypt("not-bytes")  # ty: ignore[invalid-argument-type]
         with self.assertRaisesRegex(TypeError, "^Ciphertext must be bytes.$"):
-            self.adapter.decrypt("not-bytes")
+            self.adapter.decrypt("not-bytes")  # ty: ignore[invalid-argument-type]
 
 
 if __name__ == "__main__":

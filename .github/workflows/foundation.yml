@@ -67,7 +67,7 @@ jobs:
       - name: Lint, build source and wheel distributions, and verify a clean wheel installation
         run: |
           set -eu
-          python -m pip install build ruff
+          python -m pip install build --group quality
           ruff check src tests
           ruff format --check src tests
           python -m build --outdir "$RUNNER_TEMP/distributions"
@@ -75,3 +75,5 @@ jobs:
           "$RUNNER_TEMP/dcf-installed/bin/python" -m pip install --only-binary=cryptography "$RUNNER_TEMP/distributions/"*.whl
           "$RUNNER_TEMP/dcf-installed/bin/python" -m pip check
           "$RUNNER_TEMP/dcf-installed/bin/python" -I -m unittest discover -s tests -v
+      - name: Type-check package and tests
+        run: ty check --error-on-warning --python "$RUNNER_TEMP/dcf-installed/bin/python" src tests

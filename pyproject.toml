@@ -21,6 +21,9 @@ dependencies = [
 [project.urls]
 Source = "https://github.com/mes-systems/django-cryptic-fields"
 
+[dependency-groups]
+quality = ["ruff", "ty==1.5.0"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
