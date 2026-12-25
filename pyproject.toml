@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "django-cryptic-fields"
+version = "0.1.0.dev0"
+description = "Typed encryption backend foundation for Django applications"
+readme = "README.md"
+requires-python = ">=3.10,<3.16"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+dependencies = [
+  "cryptography>=51.0.0",
+  "Django>=5.2,<6.0; python_version < '3.12'",
+  "Django>=5.2,<6.2; python_version >= '3.12' and python_version < '3.14'",
+  "Django>=5.2.8,<6.2; python_version == '3.14'",
+  "Django>=6.1.3,<6.2; python_version >= '3.15'",
+]
+
+[project.urls]
+Source = "https://github.com/mes-systems/django-cryptic-fields"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+django_cryptic_fields = ["py.typed"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100

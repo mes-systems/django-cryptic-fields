@@ -1,0 +1,77 @@
+name: Foundation checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {python: '3.10', django: '>=5.2,<5.3'}
+          - {python: '3.11', django: '>=5.2,<5.3'}
+          - {python: '3.12', django: '>=5.2,<5.3'}
+          - {python: '3.12', django: '>=6.0,<6.1'}
+          - {python: '3.12', django: '>=6.1,<6.2'}
+          - {python: '3.13', django: '>=5.2,<5.3'}
+          - {python: '3.13', django: '>=6.0,<6.1'}
+          - {python: '3.13', django: '>=6.1,<6.2'}
+          - {python: '3.14', django: '>=5.2.8,<5.3'}
+          - {python: '3.14', django: '>=6.0,<6.1'}
+          - {python: '3.14', django: '>=6.1,<6.2'}
+          - {python: '3.15', django: '>=6.1.3,<6.2'}
+          # Isolated install floors, not production dependency recommendations.
+          - {python: '3.10', django: '==5.2', crypto-floor: '51.0.0'}
+          - {python: '3.14', django: '==5.2.8', crypto-floor: '51.0.0'}
+          - {python: '3.15', django: '==6.1.3', crypto-floor: '51.0.0'}
+    name: Python ${{ matrix.python }} / Django ${{ matrix.django }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install package and run local backend tests
+        env:
+          DJANGO_RANGE: ${{ matrix.django }}
+          CRYPTO_FLOOR: ${{ matrix['crypto-floor'] }}
+        run: |
+          set -eu
+          printf 'Django%s\n' "$DJANGO_RANGE" > "$RUNNER_TEMP/constraints.txt"
+          if [ -n "$CRYPTO_FLOOR" ]; then
+              printf 'cryptography==%s\n' "$CRYPTO_FLOOR" >> "$RUNNER_TEMP/constraints.txt"
+          fi
+          python -m pip install --only-binary=cryptography -c "$RUNNER_TEMP/constraints.txt" .
+          python -m pip check
+          python -I -m unittest discover -s tests -v
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Lint, build source and wheel distributions, and verify a clean wheel installation
+        run: |
+          set -eu
+          python -m pip install build ruff
+          ruff check src tests
+          ruff format --check src tests
+          python -m build --outdir "$RUNNER_TEMP/distributions"
+          python -m venv "$RUNNER_TEMP/dcf-installed"
+          "$RUNNER_TEMP/dcf-installed/bin/python" -m pip install --only-binary=cryptography "$RUNNER_TEMP/distributions/"*.whl
+          "$RUNNER_TEMP/dcf-installed/bin/python" -m pip check
+          "$RUNNER_TEMP/dcf-installed/bin/python" -I -m unittest discover -s tests -v
