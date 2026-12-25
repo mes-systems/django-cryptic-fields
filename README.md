@@ -1,5 +1,11 @@
 # django-cryptic-fields
 
+[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
+[![ty](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ty/main/assets/badge/v0.json)](https://github.com/astral-sh/ty)
+![GitHub License](https://img.shields.io/github/license/mes-systems/django-cryptic-fields)
+![Python Version](https://img.shields.io/python/required-version-toml?tomlFilePath=https%3A%2F%2Fraw.githubusercontent.com%2Fmes-systems%2Fdjango-cryptic-fields%2Frefs%2Fheads%2Fmain%2Fpyproject.toml)
+[![Django 5.2, 6.0, 6.1](https://img.shields.io/badge/Django-5.2%20%7C%206.0%20%7C%206.1-092E20)](#local-development)
+
 An unpublished, early encryption-backend foundation for Django applications.
 This slice provides explicit named backend routing and standard Fernet
 encryption for bytes. It does not provide Django model fields, an automatic
