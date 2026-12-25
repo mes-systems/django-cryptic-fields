@@ -8,9 +8,15 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from django_cryptic_fields import BackendRegistry, BackendUnavailableError
-from django_cryptic_fields.vault import VaultProfile, VaultTransitBackend, close_vault_clients
+from django_cryptic_fields.vault import (
+    VaultAppRole,
+    VaultProfile,
+    VaultTransitBackend,
+    close_vault_clients,
+)
 
 
 def _stop(server: subprocess.Popen) -> None:
@@ -127,6 +133,39 @@ path "transit/decrypt/invoices" { capabilities = ["update"] }
                         VaultTransitBackend(
                             VaultProfile(address=origin, token=token), key="invoices"
                         ).encrypt(value)
+
+                    # Admin provisioning is separate; DCF only logs in and uses Transit.
+                    setup("sys/auth/roles", type="approle")
+                    role_path = "auth/roles/role/dcf"
+                    setup(
+                        role_path,
+                        token_type="service",
+                        token_policies=["app"],
+                        token_no_default_policy=True,
+                        token_ttl="120s",
+                        # Each round-trip exhausts one token, so the second proves re-login.
+                        token_num_uses=2,
+                        secret_id_num_uses=0,
+                    )
+                    role_response = admin.get(
+                        origin + "/v1/" + role_path + "/role-id",
+                        timeout=3,
+                        allow_redirects=False,
+                    )
+                    self.assertEqual(role_response.status_code, 200)
+                    app_role = VaultAppRole(
+                        role_id=role_response.json()["data"]["role_id"],
+                        secret_id=setup(role_path + "/secret-id").json()["data"]["secret_id"],
+                        mount="roles",
+                    )
+                    profile = VaultProfile(address=origin, approle=app_role, ca_bundle=ca)
+                    backend = BackendRegistry(
+                        {"v": VaultTransitBackend(profile, key="invoices")}, default="v"
+                    )
+                    with patch("django_cryptic_fields.vault.monotonic", return_value=1000) as clock:
+                        self.assertEqual(backend.decrypt(backend.encrypt(value)), value)
+                        clock.return_value += 90
+                        self.assertEqual(backend.decrypt(backend.encrypt(value)), value)
                 finally:
                     try:
                         close_vault_clients()

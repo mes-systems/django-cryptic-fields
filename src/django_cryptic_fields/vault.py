@@ -9,7 +9,8 @@ from binascii import Error as Base64Error
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from threading import Lock
+from threading import Condition, Lock
+from time import monotonic
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
@@ -26,6 +27,11 @@ if TYPE_CHECKING:
 _SEGMENT = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")
 _ORIGIN = re.compile(r"https://(?:[A-Za-z0-9.-]+|\[[A-Fa-f0-9:]+\])(?::[0-9]+)?")
 _CIPHERTEXT = re.compile(rb"vault:v[1-9][0-9]*:([A-Za-z0-9+/]+={0,2})")
+_CREDENTIAL = re.compile(r"[!-~]+")
+
+
+def _credential(value: object) -> bool:
+    return isinstance(value, str) and _CREDENTIAL.fullmatch(value) is not None
 
 
 def _decode_canonical(encoded: str | bytes) -> bytes | None:
@@ -44,11 +50,27 @@ def _is_native_token(token: bytes) -> bool:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class VaultAppRole:
+    """Explicit AppRole credentials; the SecretID must support repeated login."""
+
+    role_id: str = field(repr=False)
+    secret_id: str = field(repr=False)
+    mount: str = "approle"
+
+    def __post_init__(self) -> None:
+        if not _credential(self.role_id) or not _credential(self.secret_id):
+            raise ConfigurationError("Vault AppRole requires a RoleID and SecretID.")
+        if not isinstance(self.mount, str) or not _SEGMENT.fullmatch(self.mount):
+            raise ConfigurationError("Invalid Vault AppRole mount.")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class VaultProfile:
-    """Trusted configuration for one process-local static-token client pool."""
+    """Trusted connection and authentication profile for one process-local pool."""
 
     address: str
-    token: str = field(repr=False)
+    token: str | None = field(default=None, repr=False)
+    approle: VaultAppRole | None = field(default=None, repr=False)
     namespace: str | None = None
     ca_bundle: str | None = None
     timeout: float = 5.0
@@ -62,8 +84,11 @@ class VaultProfile:
             port = 0
         if port == 0:
             raise ConfigurationError("Invalid Vault address.")
-        if not isinstance(self.token, str) or not re.fullmatch(r"[!-~]+", self.token):
-            raise ConfigurationError("A nonempty static Vault token is required.")
+        if self.approle is None:
+            if not _credential(self.token):
+                raise ConfigurationError("A nonempty static Vault token is required.")
+        elif not isinstance(self.approle, VaultAppRole) or self.token is not None:
+            raise ConfigurationError("Configure exactly one Vault authentication method.")
         if self.namespace is not None and (
             not isinstance(self.namespace, str)
             or not all(_SEGMENT.fullmatch(p) for p in self.namespace.split("/"))
@@ -87,11 +112,23 @@ _MAX_CLIENTS = 8
 _MAX_PROFILES = 32
 
 
+@dataclass(frozen=True, slots=True)
+class _TokenLease:
+    value: str = field(repr=False)
+    refresh_at: float
+
+
 class _Pool:
-    def __init__(self) -> None:
+    def __init__(self, state: _Clients) -> None:
         self.idle: list[VaultHTTP] = []
         self.total = 0  # idle, borrowed, being constructed, or closing
         self.generation = 0
+        self.changed = Condition(state.lock)
+        self.login_in_progress = False
+        self.token: _TokenLease | None = None
+        self.failures = 0
+        self.retry_at = 0.0
+        self.retryable = False
 
 
 class _Clients:
@@ -129,7 +166,7 @@ def _dispose(
 
 
 def close_vault_clients(profile: VaultProfile | None = None) -> None:
-    """Drop idle connections; borrowed clients close when their current request finishes."""
+    """Forget cached tokens and retire connections without revoking in-flight tokens."""
     state = _clients
     discarded: list[tuple[VaultProfile, _Pool, VaultHTTP]] = []
     with state.lock:
@@ -141,6 +178,10 @@ def close_vault_clients(profile: VaultProfile | None = None) -> None:
             return
         for name, pool in entries:
             pool.generation += 1
+            pool.token = None
+            pool.failures = 0
+            pool.retry_at = 0.0
+            pool.changed.notify_all()
             discarded.extend((name, pool, conn) for conn in pool.idle)
             pool.idle.clear()
     for name, pool, connection in discarded:
@@ -157,6 +198,73 @@ def _new_client(profile: VaultProfile) -> VaultHTTP:
     return VaultHTTP(profile)
 
 
+def _authentication_token(
+    state: _Clients,
+    profile: VaultProfile,
+    pool: _Pool,
+    generation: int,
+    client: VaultHTTP,
+    role: VaultAppRole,
+) -> str:
+    reset = "Vault AppRole profile was reset."
+    deadline = monotonic() + 2 * profile.timeout
+    with pool.changed:
+        while True:
+            if generation != pool.generation:
+                raise RetryableTransportError(reset)
+            now = monotonic()
+            if pool.token is not None and now < pool.token.refresh_at:
+                return pool.token.value
+            if now < pool.retry_at:
+                error = RetryableTransportError if pool.retryable else BackendUnavailableError
+                raise error("Vault AppRole login is in backoff.")
+            if not pool.login_in_progress:
+                pool.login_in_progress = True
+                break
+            before_timeout = deadline - now
+            if before_timeout <= 0 or not pool.changed.wait(before_timeout):
+                raise RetryableTransportError("Timed out waiting for Vault AppRole login.")
+
+    # Start the lease clock before the network call so transit time never extends it.
+    lease = None
+    retryable = False
+    current = False
+    try:
+        token, duration = client.login(role)
+        refresh_at = now + duration - min(30, duration / 2)
+        lease = _TokenLease(token, refresh_at)
+    except RetryableTransportError:
+        retryable = True
+    except BackendUnavailableError:
+        pass
+    finally:
+        if state is _clients:
+            with pool.changed:
+                pool.login_in_progress = False
+                current = generation == pool.generation
+                if current:
+                    finished = monotonic()
+                    if lease is not None and finished >= lease.refresh_at:
+                        lease = None
+                        retryable = True
+                    pool.token = lease
+                    if lease is None:
+                        pool.retry_at = finished + min(30, 2**pool.failures)
+                        pool.failures = min(5, pool.failures + 1)
+                        pool.retryable = retryable
+                    else:
+                        pool.retry_at = 0.0
+                        pool.failures = 0
+                pool.changed.notify_all()
+
+    if not current:
+        raise RetryableTransportError(reset)
+    if lease is not None:
+        return lease.value
+    error = RetryableTransportError if retryable else BackendUnavailableError
+    raise error("Vault AppRole login failed.")
+
+
 @contextmanager
 def _borrow(profile: VaultProfile) -> Generator[VaultHTTP, None, None]:
     state = _clients
@@ -165,7 +273,7 @@ def _borrow(profile: VaultProfile) -> Generator[VaultHTTP, None, None]:
         if pool is None:
             if len(state.pools) >= _MAX_PROFILES:
                 raise ConfigurationError("Too many active Vault profiles; close unused profiles.")
-            pool = state.pools[profile] = _Pool()
+            pool = state.pools[profile] = _Pool(state)
         generation = pool.generation
         if pool.idle:
             connection = pool.idle.pop()
@@ -177,8 +285,14 @@ def _borrow(profile: VaultProfile) -> Generator[VaultHTTP, None, None]:
     try:
         if connection is None:
             connection = _new_client(profile)
+        if profile.approle is not None:
+            connection.set_token(
+                _authentication_token(state, profile, pool, generation, connection, profile.approle)
+            )
         yield connection
     finally:
+        if connection is not None and profile.approle is not None:
+            connection.set_token(None)
         reuse = False
         if connection is not None and state is _clients:
             with state.lock:

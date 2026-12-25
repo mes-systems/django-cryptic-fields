@@ -51,16 +51,21 @@ jobs:
           "$py" --version
           "$py" -m pip list
 
-      - name: Exercise installed-wheel transport, pool limits and fork behaviour
+      - name: Exercise installed-wheel transport, pool and AppRole behaviour
         run: |
           "$RUNNER_TEMP/dcf-vault/bin/python" -I - "$GITHUB_WORKSPACE/tests" <<'PY'
           import sys
           import unittest
 
-          # Only expose the test modules, never the source tree. These two suites
+          # Only expose the test modules, never the source tree. These suites
           # must run (not skip) with the extra installed on our Linux runner.
           sys.path.insert(0, sys.argv[1])
-          suites = ("test_vault_http.TransitHTTPTests", "test_vault.PoolTests")
+          suites = (
+              "test_vault_http.TransitHTTPTests",
+              "test_vault.PoolTests",
+              "test_vault_approle.AppRoleConfigurationTests",
+              "test_vault_approle.AppRoleHTTPTests",
+          )
           runner = unittest.TextTestRunner(verbosity=2)
           suite = unittest.defaultTestLoader.loadTestsFromNames(suites)
           result = runner.run(suite)
