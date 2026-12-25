@@ -1,0 +1,40 @@
+name: Installed wheel type contract
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  typed-consumer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Build and install the wheel in a fresh environment
+        run: |
+          set -eu
+          python -m pip install build --group quality
+          python -m build --wheel --outdir "$RUNNER_TEMP/typed-consumer-dist"
+          python -m venv "$RUNNER_TEMP/typed-consumer-venv"
+          "$RUNNER_TEMP/typed-consumer-venv/bin/python" -m pip install --only-binary=cryptography "$RUNNER_TEMP/typed-consumer-dist/"*.whl
+          "$RUNNER_TEMP/typed-consumer-venv/bin/python" -m pip check
+      - name: Check public types from outside the checkout
+        run: |
+          set -eu
+          consumer_dir="$(mktemp -d "$RUNNER_TEMP/typed-consumer.XXXXXXXX")"
+          cp .github/typed-consumer/*.py "$consumer_dir/"
+          cd "$consumer_dir"
+          unset PYTHONPATH
+          export TY_UV=off
+          # An explicit empty config prevents discovery of repository or user settings.
+          touch ty.toml
+          "$RUNNER_TEMP/typed-consumer-venv/bin/python" -I check.py "$(command -v ty)"
