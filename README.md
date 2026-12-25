@@ -8,7 +8,7 @@
 
 An unpublished, early encryption-backend foundation for Django applications.
 This slice provides explicit named backend routing and standard Fernet
-encryption for bytes, plus an optional static-token Vault Transit backend.
+encryption for bytes, plus an optional Vault Transit backend.
 It does not provide Django model fields, an automatic storage format, key
 rotation tooling, or a migration engine yet.
 
@@ -101,14 +101,14 @@ For private PKI, pass the absolute path to the CA bundle. Direct requests
 only: no ambient proxy credentials, client certificates, or redirects.
 Point to a serving endpoint, not a standby that sends 307. The configurable
 `timeout` applies to connect and read inactivity, not end-to-end wall time.
-No automatic retries, alternate backends, key lookup, or writes on failure.
-A malformed token format raises `InvalidCiphertextError`. A refusal from
+No automatic operation replay, alternate backends, key lookup, or writes on failure.
+Malformed Vault ciphertext raises `InvalidCiphertextError`. A refusal from
 Vault is not assumed to be data corruption: failed permissions, TLS,
 unexpected responses, and malformed remote data raise `BackendUnavailableError`;
 selected availability errors raise its subclass `RetryableTransportError`.
 
-Profiles with the same address, namespace, token, CA and timeout share a
-process-local pool across backend instances and keys. No connections or
+Profiles with the same address, namespace, authentication settings, CA and timeout
+share a process-local pool across backend instances and keys. No connections or
 optional packages are needed at construction. Each active request borrows
 its own session. The process caps a profile at eight sessions total (idle,
 active, opening, or closing). When busy, it fails immediately with a
@@ -121,11 +121,39 @@ sessions are closed and in-flight sessions retire on return. Replace old
 backends with newly configured ones; clearing a pool does not revoke a
 token. The child of a fork starts a new pool.
 
-**Not included:** AppRole login, renewal, active-node redirects, mTLS,
-derived keys, rewrap tools, or ORM adoption.
+**AppRole.** Instead of a static token, configure exactly one AppRole. Use
+[Vault AppRole](https://developer.hashicorp.com/vault/docs/auth/approle) with a
+SecretID that can be reused for subsequent logins (not a one-use or wrapped
+SecretID). Give issued tokens only the Transit permissions above. Configure
+an expiring token with enough lifetime and uses for normal traffic. The
+client does not unwrap, renew, or revoke credentials.
 
-The Vault integration workflow runs the installed-wheel Transit test on a
-disposable TLS loopback server. Local unittest discovery still skips this
+    from django_cryptic_fields.vault import VaultAppRole, VaultProfile
+
+    profile = VaultProfile(
+        address="https://vault.example.org:8200",
+        approle=VaultAppRole(role_id=app_secrets.vault_role_id,
+                            secret_id=app_secrets.vault_secret_id),
+        ca_bundle="/etc/service/vault-ca.pem",
+    )
+
+Client construction does not log in. The first call uses one login per
+profile. An active caller reauthenticates 30 seconds before the token's
+lease expires (halfway through leases shorter than one minute); no background
+worker is started. Admitted concurrent callers wait at most twice the profile
+timeout for the shared login, without starting their own request to authenticate.
+A failed login fails closed and puts later calls into a per-profile backoff
+of 1 second, doubling to 30 seconds with consecutive failures. A denied
+Transit operation is never replayed; a revoked or usage-exhausted token
+can require an explicit pool reset. Requests already admitted keep their
+own token. On SecretID rotation, replace the profile and close the old pool;
+do not log or serialize profiles or credentials.
+
+**Not included:** automatic token renewal, active-node redirects, mTLS, derived
+keys, rewrap tools, or ORM adoption.
+
+The Vault integration workflow runs installed-wheel Transit and AppRole
+checks on a disposable TLS loopback server. Local unittest discovery still skips this
 case unless `DCF_TEST_VAULT_BINARY` points to a trusted local Vault executable.
 The test uses temporary credentials and never connects to an existing Vault.
 

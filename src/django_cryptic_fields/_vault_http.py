@@ -1,12 +1,38 @@
 """Loaded on first Transit operation only. No process-global environment credentials."""
 
+from collections.abc import Callable
+
 from hvac.adapters import RawAdapter
+from hvac.api.auth_methods import AppRole
 from hvac.api.secrets_engines import Transit
 from requests import Response, Session
 from requests.exceptions import ConnectionError, RequestException, SSLError, Timeout
 
 from .errors import BackendUnavailableError, RetryableTransportError
-from .vault import VaultProfile
+from .vault import VaultAppRole, VaultProfile, _credential
+
+
+def _read_response(send: Callable[[], Response], section: str) -> dict[str, object]:
+    # Non-200 responses are never interpreted as application data. Discard remote
+    # bodies, URLs and SDK exceptions; they may contain request-specific secrets.
+    retryable = False
+    try:
+        with send() as response:
+            if response.status_code == 200:
+                body = response.json()
+                data = body.get(section) if isinstance(body, dict) else None
+                if isinstance(data, dict):
+                    return data
+            retryable = response.status_code in {429, 502, 503, 504}
+    except SSLError:
+        pass
+    except (Timeout, ConnectionError):
+        retryable = True
+    except (OSError, RequestException, ValueError):
+        pass
+    if retryable:
+        raise RetryableTransportError("Vault is temporarily unavailable.")
+    raise BackendUnavailableError("Vault rejected the request or returned invalid data.")
 
 
 class VaultHTTP:
@@ -26,36 +52,51 @@ class VaultHTTP:
             ignore_exceptions=True,
         )
         self.transit = Transit(self.adapter)
+        self.approle = AppRole(self.adapter) if profile.approle is not None else None
 
     def close(self) -> None:
         self.adapter.close()
 
-    def call(self, mount: str, key: str, value: str, encrypt: bool) -> str:
-        # A non-200 is never interpreted as application data. Discard remote bodies,
-        # URLs and SDK exceptions; they may contain request-specific secrets.
-        retryable = False
-        try:
-            response: Response
-            if encrypt:
-                response = self.transit.encrypt_data(name=key, plaintext=value, mount_point=mount)
-            else:
-                response = self.transit.decrypt_data(name=key, ciphertext=value, mount_point=mount)
-            with response:
-                if response.status_code == 200:
-                    body = response.json()
-                    data = body.get("data") if isinstance(body, dict) else None
-                    field = "ciphertext" if encrypt else "plaintext"
-                    if isinstance(data, dict) and isinstance(data.get(field), str):
-                        return data[field]
-                retryable = response.status_code in {429, 502, 503, 504}
-        except SSLError:
-            pass
-        except (Timeout, ConnectionError):
-            retryable = True
-        except (OSError, RequestException, ValueError):
-            pass
-        if retryable:
-            raise RetryableTransportError("Vault Transit is temporarily unavailable.")
-        raise BackendUnavailableError(
-            "Vault Transit rejected the request or returned invalid data."
+    def set_token(self, token: str | None) -> None:
+        # Called only by the thread with the exclusive lease on this session.
+        self.adapter.token = token
+
+    def login(self, role: VaultAppRole) -> tuple[str, int]:
+        approle = self.approle
+        if approle is None:
+            raise BackendUnavailableError("Vault AppRole is not configured.")
+        auth = _read_response(
+            lambda: approle.login(
+                role_id=role.role_id,
+                secret_id=role.secret_id,
+                mount_point=role.mount,
+                use_token=False,
+            ),
+            "auth",
         )
+        token, duration = auth.get("client_token"), auth.get("lease_duration")
+        if (
+            not isinstance(token, str)
+            or not _credential(token)
+            or type(duration) is not int
+            or not 1 <= duration <= 2**31 - 1
+        ):
+            raise BackendUnavailableError("Vault returned an invalid AppRole lease.")
+        return token, duration
+
+    def call(self, mount: str, key: str, value: str, encrypt: bool) -> str:
+        if encrypt:
+            data = _read_response(
+                lambda: self.transit.encrypt_data(name=key, plaintext=value, mount_point=mount),
+                "data",
+            )
+            result = data.get("ciphertext")
+        else:
+            data = _read_response(
+                lambda: self.transit.decrypt_data(name=key, ciphertext=value, mount_point=mount),
+                "data",
+            )
+            result = data.get("plaintext")
+        if not isinstance(result, str):
+            raise BackendUnavailableError("Vault returned invalid Transit data.")
+        return result
