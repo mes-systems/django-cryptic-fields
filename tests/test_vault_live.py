@@ -95,10 +95,14 @@ class DisposableVaultTests(unittest.TestCase):
 
                     setup("sys/mounts/transit", type="transit")
                     setup("transit/keys/invoices")
+                    setup("transit/keys/receipts")
+                    # A valid request for a pre-existing, out-of-scope key must be denied.
+                    other_plaintext = "YQ=="  # b"a", encoded for the Transit API
+                    other_ciphertext = setup("transit/encrypt/receipts", plaintext=other_plaintext)
                     setup(
                         "sys/policies/acl/app",
                         policy="""
-path "transit/encrypt/*" { capabilities = ["update"] }
+path "transit/encrypt/invoices" { capabilities = ["update"] }
 path "transit/decrypt/invoices" { capabilities = ["update"] }
 """,
                     )
@@ -114,6 +118,19 @@ path "transit/decrypt/invoices" { capabilities = ["update"] }
                     self.assertTrue(before.startswith(b"vault:v1:"))
                     self.assertEqual(backend.decrypt(before), value)
                     self.assertEqual(backend.decrypt(backend.encrypt(b"")), b"")
+                    for operation, payload in (
+                        ("encrypt", {"plaintext": other_plaintext}),
+                        ("decrypt", {"ciphertext": other_ciphertext.json()["data"]["ciphertext"]}),
+                    ):
+                        with self.subTest(operation=operation):
+                            denied = admin.post(
+                                origin + f"/v1/transit/{operation}/receipts",
+                                headers={"X-Vault-Token": token},
+                                json=payload,
+                                timeout=3,
+                                allow_redirects=False,
+                            )
+                            self.assertEqual(denied.status_code, 403)
                     setup("transit/keys/invoices/rotate")
                     after = backend.encrypt(value)
                     self.assertTrue(after.startswith(b"vault:v2:"))
