@@ -4,6 +4,10 @@ from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import Future
 from threading import Lock, get_ident
+from typing import TypeVar
+
+_Input = TypeVar("_Input")
+_Result = TypeVar("_Result")
 
 
 class SyncGate:
@@ -66,8 +70,13 @@ class SyncGate:
             return self._owner == get_ident()
 
     def run(
-        self, ready: Future[None], operation: Callable[[bytes], bytes], value: bytes, *, sync: bool
-    ) -> tuple[bool, bytes]:
+        self,
+        ready: Future[None],
+        operation: Callable[[_Input], _Result],
+        value: _Input,
+        *,
+        sync: bool,
+    ) -> tuple[_Result] | None:
         with self._lock:
             available = self._sync_offer if sync else self._async_offer
             if (
@@ -77,11 +86,11 @@ class SyncGate:
             ):
                 # Cancelled, or a live sync caller took priority. This worker
                 # has not touched the backend or changed anyone else's offer.
-                return False, b""
+                return None
             self._running = ready
             self._owner = get_ident()
         try:
-            return True, operation(value)
+            return (operation(value),)
         finally:
             with self._lock:
                 self._owner = None

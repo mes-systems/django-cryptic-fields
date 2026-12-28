@@ -8,7 +8,8 @@ from hvac.api.secrets_engines import Transit
 from requests import Response, Session
 from requests.exceptions import ConnectionError, RequestException, SSLError, Timeout
 
-from .errors import BackendUnavailableError, RetryableTransportError
+from ._vault_batch import DETAIL_STATUSES, VaultBatch, parse
+from .errors import BackendUnavailableError, BatchFailureReason, RetryableTransportError
 from .vault import VaultAppRole, VaultProfile, _credential
 
 
@@ -100,3 +101,35 @@ class VaultHTTP:
         if not isinstance(result, str):
             raise BackendUnavailableError("Vault returned invalid Transit data.")
         return result
+
+    def batch(self, mount: str, key: str, batch: VaultBatch) -> list[bytes]:
+        op = "encrypt" if batch.encrypt else "decrypt"
+        retryable = False
+        try:
+            with self.adapter.post(
+                url=f"/v1/{mount}/{op}/{key}",
+                data=batch.body,
+                headers={"Content-Type": "application/json", "Accept-Encoding": "identity"},
+                stream=True,
+            ) as response:
+                raw = bytearray()
+                if response.status_code in DETAIL_STATUSES:
+                    if response.headers.get("Content-Encoding", "").lower() not in ("", "identity"):
+                        raise batch.fail(BatchFailureReason.INVALID_RESULT)
+                    for part in response.iter_content(chunk_size=64 * 1024):
+                        if len(raw) + len(part) > batch.response_limit:
+                            raise batch.fail(BatchFailureReason.INVALID_RESULT)
+                        raw.extend(part)
+                return parse(batch, response.status_code, bytes(raw))
+        except SSLError:
+            pass
+        except (Timeout, ConnectionError):
+            retryable = True
+        except (OSError, RequestException, ValueError):
+            pass
+        reason = (
+            BatchFailureReason.RETRYABLE_TRANSPORT
+            if retryable
+            else BatchFailureReason.BACKEND_UNAVAILABLE
+        )
+        raise batch.fail(reason)
