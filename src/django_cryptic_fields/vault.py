@@ -7,6 +7,7 @@ import os
 import re
 from binascii import Error as Base64Error
 from collections.abc import Generator
+from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from threading import Condition, Lock
@@ -22,6 +23,9 @@ from .errors import (
 )
 
 if TYPE_CHECKING:
+    from asyncio import AbstractEventLoop
+
+    from ._vault_async import LoopClient
     from ._vault_http import VaultHTTP
 
 _SEGMENT = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")
@@ -124,7 +128,9 @@ class _Pool:
         self.total = 0  # idle, borrowed, being constructed, or closing
         self.generation = 0
         self.changed = Condition(state.lock)
-        self.login_in_progress = False
+        self.flight: Future[None] | None = None
+        self.async_leader: LoopClient | None = None
+        self.async_clients: dict[AbstractEventLoop, LoopClient] = {}
         self.token: _TokenLease | None = None
         self.failures = 0
         self.retry_at = 0.0
@@ -160,9 +166,53 @@ def _dispose(
             connection.close()
     finally:
         with state.lock:
-            pool.total -= 1
-            if pool.total == 0:
-                del state.pools[profile]
+            if state.pools.get(profile) is pool:
+                pool.total -= 1
+                if pool.total == 0:
+                    del state.pools[profile]
+
+
+def _abandon_closed_owner(pool: _Pool, owner: LoopClient) -> None:
+    # Called under the metadata lock only after its loop has irrevocably closed.
+    # This releases our references, not sockets: application shutdown MUST await
+    # aclose before closing a loop to guarantee operating-system resource cleanup.
+    if pool.async_clients.get(owner.loop) is not owner:
+        return
+    if pool.async_leader is owner and pool.flight is not None:
+        _complete_auth(pool, pool.generation, pool.flight, None, True, abandoned=True)
+    del pool.async_clients[owner.loop]
+    pool.total -= max(1, owner.active)
+
+
+def _ask_idle_owner_to_retire(pool: _Pool) -> None:
+    # Called under the registry lock. Request at most one retirement; only a live
+    # owner's own loop confirms the client is idle and actually closes transport.
+    if any(item.eviction_requested for item in pool.async_clients.values()):
+        return
+    for item in pool.async_clients.values():
+        if not item.active and item.loop.is_running() and item.schedule_close(only_if_idle=True):
+            item.eviction_requested = True
+            return
+
+
+def _get_pool(state: _Clients, profile: VaultProfile) -> _Pool:
+    # Check the matching pool, and sweep the (bounded) registry only under profile
+    # pressure. Never drive an abandoned transport from a new thread/event loop.
+    for name in tuple(state.pools) if len(state.pools) >= _MAX_PROFILES else (profile,):
+        existing = state.pools.get(name)
+        if existing is None:
+            continue
+        for owner in tuple(existing.async_clients.values()):
+            if owner.loop.is_closed():
+                _abandon_closed_owner(existing, owner)
+        if not existing.total:
+            del state.pools[name]
+    pool = state.pools.get(profile)
+    if pool is None:
+        if len(state.pools) >= _MAX_PROFILES:
+            raise ConfigurationError("Too many active Vault profiles; close unused profiles.")
+        pool = state.pools[profile] = _Pool(state)
+    return pool
 
 
 def close_vault_clients(profile: VaultProfile | None = None) -> None:
@@ -171,7 +221,7 @@ def close_vault_clients(profile: VaultProfile | None = None) -> None:
     discarded: list[tuple[VaultProfile, _Pool, VaultHTTP]] = []
     with state.lock:
         if profile is None:
-            entries = state.pools.items()
+            entries = tuple(state.pools.items())
         elif (pool := state.pools.get(profile)) is not None:
             entries = ((profile, pool),)
         else:
@@ -182,6 +232,11 @@ def close_vault_clients(profile: VaultProfile | None = None) -> None:
             pool.failures = 0
             pool.retry_at = 0.0
             pool.changed.notify_all()
+            for async_client in tuple(pool.async_clients.values()):
+                if not async_client.schedule_close():
+                    _abandon_closed_owner(pool, async_client)
+            if pool.total == 0:
+                del state.pools[name]
             discarded.extend((name, pool, conn) for conn in pool.idle)
             pool.idle.clear()
     for name, pool, connection in discarded:
@@ -198,6 +253,61 @@ def _new_client(profile: VaultProfile) -> VaultHTTP:
     return VaultHTTP(profile)
 
 
+def _claim_auth(pool: _Pool, generation: int, now: float) -> str | Future[None] | None:
+    """Called under the short profile lock. Future carries no token or exception."""
+    if generation != pool.generation:
+        raise RetryableTransportError("Vault AppRole profile was reset.")
+    if pool.token is not None and now < pool.token.refresh_at:
+        return pool.token.value
+    if now < pool.retry_at:
+        error = RetryableTransportError if pool.retryable else BackendUnavailableError
+        raise error("Vault AppRole login is in backoff.")
+    if pool.flight is not None:
+        return pool.flight
+    pool.flight = Future()
+    return None
+
+
+def _complete_auth(
+    pool: _Pool,
+    generation: int,
+    flight: Future[None],
+    lease: _TokenLease | None,
+    retryable: bool,
+    *,
+    abandoned: bool,
+) -> tuple[str | None, bool]:
+    """Publish once to both thread and event-loop waiters, never a partial lease."""
+    if pool.flight is not flight:
+        # An abandoned owner's delayed finally must not finish its successor.
+        return None, True
+    pool.flight = None
+    pool.async_leader = None
+    if generation == pool.generation and not abandoned:
+        finished = monotonic()
+        if lease is not None and finished >= lease.refresh_at:
+            lease = None
+            retryable = True
+        pool.token = lease
+        if lease is None:
+            pool.retry_at = finished + min(30, 2**pool.failures)
+            pool.failures = min(5, pool.failures + 1)
+            pool.retryable = retryable
+        else:
+            pool.retry_at = 0.0
+            pool.failures = 0
+    else:
+        lease = None
+        retryable = True
+    pool.changed.notify_all()
+    flight.set_result(None)
+    return lease.value if lease is not None else None, retryable
+
+
+def _lease(started: float, token: str, duration: int) -> _TokenLease:
+    return _TokenLease(token, started + duration - min(30, duration / 2))
+
+
 def _authentication_token(
     state: _Clients,
     profile: VaultProfile,
@@ -206,33 +316,26 @@ def _authentication_token(
     client: VaultHTTP,
     role: VaultAppRole,
 ) -> str:
-    reset = "Vault AppRole profile was reset."
     deadline = monotonic() + 2 * profile.timeout
     with pool.changed:
         while True:
-            if generation != pool.generation:
-                raise RetryableTransportError(reset)
             now = monotonic()
-            if pool.token is not None and now < pool.token.refresh_at:
-                return pool.token.value
-            if now < pool.retry_at:
-                error = RetryableTransportError if pool.retryable else BackendUnavailableError
-                raise error("Vault AppRole login is in backoff.")
-            if not pool.login_in_progress:
-                pool.login_in_progress = True
+            decision = _claim_auth(pool, generation, now)
+            if isinstance(decision, str):
+                return decision
+            if decision is None:
+                flight = pool.flight
+                assert flight is not None
                 break
             before_timeout = deadline - now
             if before_timeout <= 0 or not pool.changed.wait(before_timeout):
                 raise RetryableTransportError("Timed out waiting for Vault AppRole login.")
 
-    # Start the lease clock before the network call so transit time never extends it.
     lease = None
+    result = None
     retryable = False
-    current = False
     try:
-        token, duration = client.login(role)
-        refresh_at = now + duration - min(30, duration / 2)
-        lease = _TokenLease(token, refresh_at)
+        lease = _lease(now, *client.login(role))
     except RetryableTransportError:
         retryable = True
     except BackendUnavailableError:
@@ -240,27 +343,11 @@ def _authentication_token(
     finally:
         if state is _clients:
             with pool.changed:
-                pool.login_in_progress = False
-                current = generation == pool.generation
-                if current:
-                    finished = monotonic()
-                    if lease is not None and finished >= lease.refresh_at:
-                        lease = None
-                        retryable = True
-                    pool.token = lease
-                    if lease is None:
-                        pool.retry_at = finished + min(30, 2**pool.failures)
-                        pool.failures = min(5, pool.failures + 1)
-                        pool.retryable = retryable
-                    else:
-                        pool.retry_at = 0.0
-                        pool.failures = 0
-                pool.changed.notify_all()
-
-    if not current:
-        raise RetryableTransportError(reset)
-    if lease is not None:
-        return lease.value
+                result, retryable = _complete_auth(
+                    pool, generation, flight, lease, retryable, abandoned=False
+                )
+    if result is not None:
+        return result
     error = RetryableTransportError if retryable else BackendUnavailableError
     raise error("Vault AppRole login failed.")
 
@@ -269,16 +356,16 @@ def _authentication_token(
 def _borrow(profile: VaultProfile) -> Generator[VaultHTTP, None, None]:
     state = _clients
     with state.lock:
-        pool = state.pools.get(profile)
-        if pool is None:
-            if len(state.pools) >= _MAX_PROFILES:
-                raise ConfigurationError("Too many active Vault profiles; close unused profiles.")
-            pool = state.pools[profile] = _Pool(state)
+        pool = _get_pool(state, profile)
         generation = pool.generation
         if pool.idle:
             connection = pool.idle.pop()
         else:
             if pool.total >= _MAX_CLIENTS:
+                # A synchronous caller cannot safely drive or wait on a foreign
+                # event loop. Ask an idle transport's owner to retire it; no implicit
+                # retry and no new connection until the slot is actually released.
+                _ask_idle_owner_to_retire(pool)
                 raise RetryableTransportError("Vault Transit client pool is busy.")
             pool.total += 1
             connection = None
@@ -316,24 +403,63 @@ class VaultTransitBackend:
         self._profile, self._mount, self._key = profile, mount, key
 
     def encrypt(self, plaintext: bytes) -> bytes:
-        if not isinstance(plaintext, bytes):
-            raise TypeError("Plaintext must be bytes.")
+        value = _encrypt_input(plaintext)
         with _borrow(self._profile) as client:
-            token = client.call(self._mount, self._key, base64.b64encode(plaintext).decode(), True)
-        if token.isascii():
-            data = token.encode("ascii")
-            if _is_native_token(data):
-                return data
-        raise BackendUnavailableError("Vault returned an invalid ciphertext response.")
+            token = client.call(self._mount, self._key, value, True)
+        return _encrypt_output(token)
 
     def decrypt(self, ciphertext: bytes) -> bytes:
-        if not isinstance(ciphertext, bytes):
-            raise TypeError("Ciphertext must be bytes.")
-        if not _is_native_token(ciphertext):
-            raise InvalidCiphertextError("Invalid Vault ciphertext format.")
+        value = _decrypt_input(ciphertext)
         with _borrow(self._profile) as client:
-            encoded = client.call(self._mount, self._key, ciphertext.decode("ascii"), False)
-        result = _decode_canonical(encoded)
-        if result is not None:
-            return result
-        raise BackendUnavailableError("Vault returned an invalid plaintext response.")
+            encoded = client.call(self._mount, self._key, value, False)
+        return _decrypt_output(encoded)
+
+    async def aencrypt(self, plaintext: bytes) -> bytes:
+        from ._vault_async import call
+
+        return _encrypt_output(
+            await call(self._profile, self._mount, self._key, _encrypt_input(plaintext), True)
+        )
+
+    async def adecrypt(self, ciphertext: bytes) -> bytes:
+        from ._vault_async import call
+
+        return _decrypt_output(
+            await call(self._profile, self._mount, self._key, _decrypt_input(ciphertext), False)
+        )
+
+
+async def aclose_vault_clients(profile: VaultProfile | None = None) -> None:
+    """Drain and close async transports on the running loop before shutting it down."""
+    from ._vault_async import close
+
+    await close(profile)
+
+
+def _encrypt_input(plaintext: bytes) -> str:
+    if not isinstance(plaintext, bytes):
+        raise TypeError("Plaintext must be bytes.")
+    return base64.b64encode(plaintext).decode("ascii")
+
+
+def _decrypt_input(ciphertext: bytes) -> str:
+    if not isinstance(ciphertext, bytes):
+        raise TypeError("Ciphertext must be bytes.")
+    if not _is_native_token(ciphertext):
+        raise InvalidCiphertextError("Invalid Vault ciphertext format.")
+    return ciphertext.decode("ascii")
+
+
+def _encrypt_output(token: str) -> bytes:
+    if token.isascii():
+        data = token.encode("ascii")
+        if _is_native_token(data):
+            return data
+    raise BackendUnavailableError("Vault returned an invalid ciphertext response.")
+
+
+def _decrypt_output(encoded: str) -> bytes:
+    result = _decode_canonical(encoded)
+    if result is not None:
+        return result
+    raise BackendUnavailableError("Vault returned an invalid plaintext response.")

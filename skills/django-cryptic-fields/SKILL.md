@@ -36,6 +36,31 @@ description: Guide safe adoption of django-cryptic-fields in a consuming Django 
   outage, generate substitute production keys, silently relax guarantees, or
   treat invalid, unavailable, missing, and empty values as interchangeable.
 
+## Use the bytes API in an async application
+
+- When the installed version supports it, use `await registry.aencrypt(data)`
+  and `await registry.adecrypt(data)` from async views and jobs. Inject a
+  registry from trusted application configuration. The optional `backend=`
+  argument has the same meaning as in the sync API. Verify that bytes produced
+  by one mode are readable by the other with the same backend and key.
+- Prefer the native async path for Vault; do not wrap sync Vault calls yourself.
+  Keep one registry in worker application state via a lifespan-capable ASGI
+  wrapper or deployment-owned async startup/shutdown hooks. Stock Django's
+  ASGI handler does not run lifespan. After draining work, await
+  `aclose_vault_clients(profile)` on each loop that used it, before that loop
+  stops. Handle cleanup timeout within the shutdown hook while the owning
+  loop is still running. Await cleanup again within the deployment's shutdown
+  deadline, not the Transit operation. This is not a credential reset.
+  For an example see the [README](../../README.md#vault-transit-optional).
+- A sync-only custom backend still works through the registry if it tolerates
+  worker threads. Keep a single registry for a non-thread-safe backend. Do not
+  use an offload adapter for a connection that requires a particular thread.
+  Cancellation does not undo a thread or network operation that already started;
+  do not automatically repeat an operation with an uncertain outcome.
+- The async methods are explicit calls on single byte values, not asynchronous
+  field hooks. Do not imply that changing a Django view to async will batch ORM
+  work or make field access safe for hidden network I/O.
+
 ## Change a field or query
 
 - Choose a field that preserves the model's Python type and its null, blank,
