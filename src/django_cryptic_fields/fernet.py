@@ -8,13 +8,18 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from .errors import ConfigurationError, InvalidCiphertextError
 
+# Standard Fernet wire format: version, timestamp, IV, padded blocks, HMAC.
+_BLOCK_BYTES = 16
+_FIXED_BYTES = 1 + 8 + _BLOCK_BYTES + 32
 
-def _canonical_urlsafe_base64(value: bytes) -> bool:
+
+def _decode_canonical(value: bytes) -> bytes | None:
     # Validate only transport encoding; authentication remains Fernet's job.
     try:
-        return urlsafe_b64encode(b64decode(value, altchars=b"-_", validate=True)) == value
+        decoded = b64decode(value, altchars=b"-_", validate=True)
     except Base64Error:
-        return False
+        return None
+    return decoded if urlsafe_b64encode(decoded) == value else None
 
 
 class FernetBackend:
@@ -30,7 +35,7 @@ class FernetBackend:
                 encoded = key
             else:
                 raise TypeError
-            if len(encoded) != 44 or not _canonical_urlsafe_base64(encoded):
+            if len(encoded) != 44 or _decode_canonical(encoded) is None:
                 raise ValueError
             self._fernet = Fernet(encoded)
         except (ValueError, TypeError):
@@ -42,12 +47,27 @@ class FernetBackend:
             raise TypeError("Plaintext must be bytes.")
         return self._fernet.encrypt(plaintext)
 
-    def decrypt(self, ciphertext: bytes) -> bytes:
-        """Reject invalid tokens without returning plaintext, empty values, or fallbacks."""
+    @staticmethod
+    def _envelope_ciphertext_bound(plaintext_size: int) -> int:
+        padded = (plaintext_size // _BLOCK_BYTES + 1) * _BLOCK_BYTES
+        return 4 * ((_FIXED_BYTES + padded + 2) // 3)
+
+    @staticmethod
+    def _preflight_envelope_ciphertext(ciphertext: bytes) -> None:
         if not isinstance(ciphertext, bytes):
             raise TypeError("Ciphertext must be bytes.")
-        if not _canonical_urlsafe_base64(ciphertext):
+        raw = _decode_canonical(ciphertext)
+        if (
+            raw is None
+            or not raw.startswith(b"\x80")
+            or len(raw) < _FIXED_BYTES + _BLOCK_BYTES
+            or (len(raw) - _FIXED_BYTES) % _BLOCK_BYTES
+        ):
             raise InvalidCiphertextError("Invalid Fernet ciphertext.")
+
+    def decrypt(self, ciphertext: bytes) -> bytes:
+        """Reject invalid tokens without returning plaintext, empty values, or fallbacks."""
+        self._preflight_envelope_ciphertext(ciphertext)
         try:
             return self._fernet.decrypt(ciphertext)
         except InvalidToken:

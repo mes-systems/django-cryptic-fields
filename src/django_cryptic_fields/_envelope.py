@@ -1,0 +1,459 @@
+"""Authenticated DCF envelope operations over explicitly configured native backends."""
+
+from asyncio import to_thread
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from itertools import islice
+from types import MappingProxyType
+from typing import Protocol
+
+from ._envelope_codec import (
+    EnvelopeSuite,
+    RouteIdentity,
+    _authenticated_payload_offset,
+    encode_header,
+    encode_inner,
+    split_envelope,
+)
+from ._keyring import KeyringSnapshot
+from .aead import AESGCMBackend
+from .core import BackendRegistry, CryptoBackend
+from .errors import (
+    BackendUnavailableError,
+    BatchFailureReason,
+    BatchOperationError,
+    ConfigurationError,
+    InvalidCiphertextError,
+)
+from .fernet import FernetBackend
+
+_MIB = 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class EnvelopeLimits:
+    """Bounds for application values, complete tokens and batch input/output.
+
+    These are admission limits, not limits on a remote provider's transport
+    buffers. Native backends may have additional, lower operational limits.
+    """
+
+    max_plaintext_bytes: int = _MIB
+    max_token_bytes: int = 2 * _MIB
+    max_batch_items: int = 256
+    max_batch_bytes: int = 8 * _MIB
+
+    def __post_init__(self) -> None:
+        for value, maximum in (
+            (self.max_plaintext_bytes, 16 * _MIB),
+            (self.max_token_bytes, 32 * _MIB),
+            (self.max_batch_items, 1024),
+            (self.max_batch_bytes, 64 * _MIB),
+        ):
+            if type(value) is not int or not 1 <= value <= maximum:
+                raise ConfigurationError("Invalid DCF envelope limits.")
+
+
+class _BatchPreflight(Protocol):
+    def __call__(self, values: tuple[bytes, ...], *, encrypt: bool) -> None: ...
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Binding:
+    route: RouteIdentity
+    alias: str
+    header: bytes
+    inner_prefix_size: int
+    check_ciphertext: Callable[[bytes], None]
+    ciphertext_size: Callable[[int], int] | None = None
+    check_batch: _BatchPreflight | None = None
+
+
+def _bind(
+    route: RouteIdentity, alias: str, backend: CryptoBackend, policy_id: str, purpose: str
+) -> _Binding:
+    header = encode_header(route)
+    prefix_size = len(
+        encode_inner(b"", route, policy_id=policy_id, purpose=purpose, max_plaintext_bytes=0)
+    )
+    if route.suite is EnvelopeSuite.FERNET and type(backend) is FernetBackend:
+        return _Binding(
+            route,
+            alias,
+            header,
+            prefix_size,
+            backend._preflight_envelope_ciphertext,
+            backend._envelope_ciphertext_bound,
+        )
+    if route.suite is EnvelopeSuite.AES_256_GCM and type(backend) is AESGCMBackend:
+        return _Binding(
+            route,
+            alias,
+            header,
+            prefix_size,
+            backend._preflight_envelope_ciphertext,
+            backend._envelope_ciphertext_bound,
+        )
+    if route.suite is EnvelopeSuite.VAULT_TRANSIT:
+        # Keep the optional provider out of the local-only import path.
+        from .vault import VaultTransitBackend
+
+        if type(backend) is VaultTransitBackend:
+            return _Binding(
+                route,
+                alias,
+                header,
+                prefix_size,
+                backend._preflight_envelope_ciphertext,
+                check_batch=backend._preflight_envelope_batch,
+            )
+    raise ConfigurationError("Invalid DCF envelope backend binding.")
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Item:
+    binding: _Binding
+    value: bytes
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Group:
+    binding: _Binding
+    positions: tuple[int, ...]
+    values: tuple[bytes, ...]
+
+
+class _InvalidResult(BackendUnavailableError):
+    """The selected backend returned bytes that cannot be admitted."""
+
+
+class _BatchBudgetError(ValueError):
+    pass
+
+
+def _budget_error(indices: tuple[int, ...] = ()) -> BatchOperationError:
+    return BatchOperationError(indices, reason=BatchFailureReason.OPERATION_FAILED)
+
+
+def _remap(error: BatchOperationError, positions: tuple[int, ...]) -> BatchOperationError:
+    # Preserve unknown positions. Earlier groups may already have run; omitted
+    # indices are not proof that any individual operation succeeded.
+    if any(index >= len(positions) for index in error.indices):
+        return BatchOperationError((), reason=BatchFailureReason.INVALID_RESULT)
+    return BatchOperationError(
+        tuple(positions[index] for index in error.indices), reason=error.reason
+    )
+
+
+@dataclass(frozen=True, slots=True, repr=False, eq=False, init=False)
+class EnvelopeBackend:
+    """Fixed trusted keyring and policy, with one active writer and no fallback.
+
+    Only the shipped backend classes may bind suites in v1. Sharing distinct
+    Python objects is not proof of distinct key material: callers must provision
+    dedicated keys and enforce deployment/nonce budgets. Activate a staged
+    route by constructing a new adapter for subsequent operations.
+    """
+
+    _keyring: KeyringSnapshot
+    _registry: BackendRegistry
+    _bindings: Mapping[str, _Binding]
+    _policy_id: str
+    _purpose: str
+    _limits: EnvelopeLimits
+
+    def __init__(
+        self,
+        *,
+        keyring: KeyringSnapshot,
+        backends: Mapping[str, CryptoBackend],
+        policy_id: str,
+        purpose: str,
+        limits: EnvelopeLimits = EnvelopeLimits(),
+    ) -> None:
+        if type(keyring) is not KeyringSnapshot or type(limits) is not EnvelopeLimits:
+            raise ConfigurationError("Invalid DCF envelope configuration.")
+        if not isinstance(backends, Mapping):
+            raise ConfigurationError("Invalid DCF envelope backend mapping.")
+
+        aliases = set(keyring.routes.values())
+        copied: dict[str, CryptoBackend] = {}
+        identities: set[int] = set()
+        for alias, backend in backends.items():
+            if (
+                type(alias) is not str
+                or alias not in aliases
+                or alias in copied
+                or id(backend) in identities
+            ):
+                raise ConfigurationError("Invalid DCF envelope backend binding.")
+            copied[alias] = backend
+            identities.add(id(backend))
+        if copied.keys() != aliases:
+            raise ConfigurationError("Invalid DCF envelope backend mapping.")
+        bindings = {
+            alias: _bind(route, alias, copied[alias], policy_id, purpose)
+            for route, alias in keyring.routes.items()
+        }
+
+        object.__setattr__(self, "_keyring", keyring)
+        object.__setattr__(self, "_registry", BackendRegistry(copied, default=keyring.active_alias))
+        object.__setattr__(self, "_bindings", MappingProxyType(bindings))
+        object.__setattr__(self, "_policy_id", policy_id)
+        object.__setattr__(self, "_purpose", purpose)
+        object.__setattr__(self, "_limits", limits)
+
+    def _encryption_size(self, binding: _Binding, value: bytes) -> int | None:
+        if len(value) > self._limits.max_plaintext_bytes:
+            raise ValueError("Plaintext exceeds DCF byte limit.")
+        output_size = None
+        if binding.ciphertext_size is not None:
+            output_size = len(binding.header) + binding.ciphertext_size(
+                binding.inner_prefix_size + len(value)
+            )
+        if (
+            len(binding.header) >= self._limits.max_token_bytes
+            or output_size is not None
+            and output_size > self._limits.max_token_bytes
+        ):
+            raise ValueError("Envelope exceeds DCF token limit.")
+        return output_size
+
+    def _encode(self, binding: _Binding, value: bytes) -> bytes:
+        return encode_inner(
+            value,
+            binding.route,
+            policy_id=self._policy_id,
+            purpose=self._purpose,
+            max_plaintext_bytes=self._limits.max_plaintext_bytes,
+        )
+
+    def _prepare(self, value: bytes, *, encrypt: bool, batch: bool = False) -> _Item:
+        if type(value) is not bytes:
+            raise TypeError("DCF envelope input must be bytes.")
+        if encrypt:
+            binding = self._bindings[self._keyring.active_alias]
+            self._encryption_size(binding, value)
+            return _Item(binding, self._encode(binding, value))
+
+        route, body = split_envelope(value, max_token_bytes=self._limits.max_token_bytes)
+        binding = self._bindings[self._keyring.resolve(route)]
+        if not batch or binding.check_batch is None:
+            binding.check_ciphertext(body)
+        return _Item(binding, body)
+
+    def _finish(
+        self, binding: _Binding, value: bytes, *, encrypt: bool, remaining: int | None = None
+    ) -> bytes:
+        if type(value) is not bytes:
+            raise _InvalidResult("Invalid DCF backend result.")
+        if encrypt:
+            size = len(binding.header) + len(value)
+            if not value or size > self._limits.max_token_bytes:
+                raise _InvalidResult("Invalid DCF backend result.")
+            try:
+                binding.check_ciphertext(value)
+            except InvalidCiphertextError:
+                raise _InvalidResult("Invalid DCF backend result.") from None
+            if remaining is not None and size > remaining:
+                raise _BatchBudgetError("DCF batch result exceeds byte limit.")
+            return binding.header + value
+
+        offset = _authenticated_payload_offset(
+            value,
+            binding.route,
+            policy_id=self._policy_id,
+            purpose=self._purpose,
+            max_plaintext_bytes=self._limits.max_plaintext_bytes,
+        )
+        if remaining is not None and len(value) - offset > remaining:
+            raise _BatchBudgetError("DCF batch result exceeds byte limit.")
+        return value[offset:]
+
+    def encrypt(self, plaintext: bytes) -> bytes:
+        item = self._prepare(plaintext, encrypt=True)
+        return self._finish(
+            item.binding,
+            self._registry.encrypt(item.value, backend=item.binding.alias),
+            encrypt=True,
+        )
+
+    def decrypt(self, ciphertext: bytes) -> bytes:
+        item = self._prepare(ciphertext, encrypt=False)
+        return self._finish(
+            item.binding,
+            self._registry.decrypt(item.value, backend=item.binding.alias),
+            encrypt=False,
+        )
+
+    async def aencrypt(self, plaintext: bytes) -> bytes:
+        item = await to_thread(self._prepare, plaintext, encrypt=True)
+        result = await self._registry.aencrypt(item.value, backend=item.binding.alias)
+        return await to_thread(self._finish, item.binding, result, encrypt=True)
+
+    async def adecrypt(self, ciphertext: bytes) -> bytes:
+        item = await to_thread(self._prepare, ciphertext, encrypt=False)
+        result = await self._registry.adecrypt(item.value, backend=item.binding.alias)
+        return await to_thread(self._finish, item.binding, result, encrypt=False)
+
+    def _snapshot(self, values: Sequence[bytes], *, encrypt: bool) -> tuple[bytes, ...]:
+        if not isinstance(values, Sequence) or isinstance(
+            values, (bytes, bytearray, memoryview, str)
+        ):
+            raise TypeError("DCF batch input must be a sequence of bytes.")
+        items: list[bytes] = []
+        total = 0
+        # The sequence may implement iteration/length itself. Never trust a
+        # custom length hint or materialize an unbounded sequence.
+        for index, value in enumerate(islice(values, self._limits.max_batch_items + 1)):
+            if index >= self._limits.max_batch_items:
+                raise _budget_error()
+            if type(value) is not bytes:
+                raise TypeError(f"DCF batch item at index {index} must be bytes.")
+            if encrypt and len(value) > self._limits.max_plaintext_bytes:
+                raise _budget_error((index,))
+            if not encrypt and len(value) > self._limits.max_token_bytes:
+                raise BatchOperationError((index,), reason=BatchFailureReason.INVALID_CIPHERTEXT)
+            total += len(value)
+            if total > self._limits.max_batch_bytes:
+                raise _budget_error()
+            items.append(value)
+        return tuple(items)
+
+    def _plan(self, items: tuple[bytes, ...], *, encrypt: bool) -> tuple[_Group, ...]:
+        if not items:
+            return ()
+        groups: dict[_Binding, list[tuple[int, bytes]]] = {}
+        if encrypt:
+            binding = self._bindings[self._keyring.active_alias]
+            predicted = 0
+            # The active local backend has an exact ciphertext size. Admit the
+            # entire aggregate before materializing any framed plaintext.
+            for index, value in enumerate(items):
+                try:
+                    predicted += self._encryption_size(binding, value) or 0
+                except ValueError:
+                    failure = _budget_error((index,))
+                else:
+                    if predicted > self._limits.max_batch_bytes:
+                        raise _budget_error()
+                    continue
+                raise failure from None
+            groups[binding] = [
+                (index, self._encode(binding, value)) for index, value in enumerate(items)
+            ]
+        else:
+            for index, value in enumerate(items):
+                try:
+                    item = self._prepare(value, encrypt=False, batch=True)
+                except InvalidCiphertextError:
+                    failure = BatchOperationError(
+                        (index,), reason=BatchFailureReason.INVALID_CIPHERTEXT
+                    )
+                else:
+                    groups.setdefault(item.binding, []).append((index, item.value))
+                    continue
+                raise failure from None
+
+        planned: list[_Group] = []
+        # Every group's local validation must succeed before any group dispatch.
+        for binding, rows in groups.items():
+            positions = tuple(index for index, _ in rows)
+            group = _Group(binding, positions, tuple(value for _, value in rows))
+            if binding.check_batch is not None:
+                try:
+                    binding.check_batch(group.values, encrypt=encrypt)
+                except BatchOperationError as exc:
+                    failure = _remap(exc, positions)
+                else:
+                    planned.append(group)
+                    continue
+                raise failure from None
+            planned.append(group)
+
+        return tuple(planned)
+
+    def _plan_sequence(self, values: Sequence[bytes], *, encrypt: bool) -> tuple[_Group, ...]:
+        return self._plan(self._snapshot(values, encrypt=encrypt), encrypt=encrypt)
+
+    async def _aplan(self, values: Sequence[bytes], *, encrypt: bool) -> tuple[_Group, ...]:
+        if type(values) is list or type(values) is tuple:
+            # Snapshot mutable builtins before yielding to the caller. No custom
+            # application callbacks run here; all framing/native planning is off-loop.
+            items = self._snapshot(values, encrypt=encrypt)
+            return await to_thread(self._plan, items, encrypt=encrypt)
+        # Custom iteration may block; the worker does local planning only.
+        return await to_thread(self._plan_sequence, values, encrypt=encrypt)
+
+    def _admit_group(
+        self,
+        group: _Group,
+        result: list[bytes],
+        output: list[bytes],
+        remaining: int,
+        *,
+        encrypt: bool,
+    ) -> int:
+        for position, value in zip(group.positions, result, strict=True):
+            try:
+                decoded = self._finish(group.binding, value, encrypt=encrypt, remaining=remaining)
+            except InvalidCiphertextError:
+                failure = BatchOperationError(
+                    (position,), reason=BatchFailureReason.INVALID_CIPHERTEXT
+                )
+            except _InvalidResult:
+                failure = BatchOperationError((position,), reason=BatchFailureReason.INVALID_RESULT)
+            except _BatchBudgetError:
+                failure = _budget_error()
+            else:
+                output[position] = decoded
+                remaining -= len(decoded)
+                continue
+            raise failure from None
+        return remaining
+
+    def _many(self, values: Sequence[bytes], *, encrypt: bool) -> list[bytes]:
+        groups = self._plan_sequence(values, encrypt=encrypt)
+        operation = self._registry.encrypt_many if encrypt else self._registry.decrypt_many
+        output = [b""] * sum(len(group.positions) for group in groups)
+        remaining = self._limits.max_batch_bytes
+        for group in groups:
+            try:
+                result = operation(group.values, backend=group.binding.alias)
+            except BatchOperationError as exc:
+                failure = _remap(exc, group.positions)
+            else:
+                remaining = self._admit_group(group, result, output, remaining, encrypt=encrypt)
+                continue
+            raise failure from None
+        return output
+
+    async def _amany(self, values: Sequence[bytes], *, encrypt: bool) -> list[bytes]:
+        groups = await self._aplan(values, encrypt=encrypt)
+        operation = self._registry.aencrypt_many if encrypt else self._registry.adecrypt_many
+        output = [b""] * sum(len(group.positions) for group in groups)
+        remaining = self._limits.max_batch_bytes
+        for group in groups:
+            try:
+                result = await operation(group.values, backend=group.binding.alias)
+            except BatchOperationError as exc:
+                failure = _remap(exc, group.positions)
+            else:
+                remaining = await to_thread(
+                    self._admit_group, group, result, output, remaining, encrypt=encrypt
+                )
+                continue
+            raise failure from None
+        return output
+
+    def encrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
+        return self._many(plaintexts, encrypt=True)
+
+    def decrypt_many(self, ciphertexts: Sequence[bytes]) -> list[bytes]:
+        return self._many(ciphertexts, encrypt=False)
+
+    async def aencrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
+        return await self._amany(plaintexts, encrypt=True)
+
+    async def adecrypt_many(self, ciphertexts: Sequence[bytes]) -> list[bytes]:
+        return await self._amany(ciphertexts, encrypt=False)

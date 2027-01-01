@@ -9,8 +9,9 @@
 An unpublished, early encryption-backend foundation for Django applications.
 Choose a named backend for synchronous or asynchronous byte operations:
 local Fernet, local AES-256-GCM, or optional Vault Transit.
-It does not provide Django model fields, an automatic storage format, key
-rotation tooling, or a migration engine yet.
+An explicit envelope adapter adds an authenticated storage format and logical
+key routing. Django model fields, key management and migration tools are not
+included yet.
 
 ## Local development
 
@@ -32,6 +33,10 @@ not Django ORM, database, all Vault versions, or production compatibility. See
 [Django's Python compatibility](https://docs.djangoproject.com/en/dev/faq/install/#what-python-version-can-i-use-with-django).
 
 ## Bytes API
+
+The raw backend APIs keep their native ciphertext formats. Use the
+[envelope adapter](#dcf-v1-envelopes) only when your storage policy explicitly
+selects the DCF format.
 
 This example creates a **disposable** key for one process only:
 
@@ -201,6 +206,113 @@ Keep application batches small enough to hold their inputs and outputs in memory
 Use these calls explicitly in jobs that already have a group of byte values.
 They do not group ORM operations automatically, change hooks such as
 `from_db_value`, or provide model fields or a migration command.
+
+## DCF v1 envelopes
+
+`EnvelopeBackend` implements the same single-value and batch byte APIs
+(sync and async) over a fixed `KeyringSnapshot`. Use it directly or as a
+backend in a registry. Each adapter has one active write route; all configured
+routes can read. Only the exact shipped `FernetBackend`, `AESGCMBackend`
+and optional `VaultTransitBackend` classes can bind the corresponding suites.
+Custom backends remain available in the raw registry API, not inside this v1
+adapter.
+
+The cleartext header (`DCF\x01`, one-byte suite, uint32 big-endian logical
+version, one-byte key ID length, ASCII key ID) precedes opaque native
+ciphertext. The suite values are 1 (Fernet), 2 (AES-256-GCM) and 4 (Vault
+Transit); 3 is reserved. ChaCha20-Poly1305 is not supported. The header is
+**unverified** until the selected backend authenticates and decrypts the
+body and the adapter checks the inner frame against the expected policy,
+purpose and complete header. Select readers only through the explicit
+trusted route map, never by constructing a backend from header values.
+There is no trial decryption, format detection, or fallback to raw ciphertext.
+
+A route is identified by its suite, logical key ID and positive version.
+Use non-secret ASCII names for key IDs, policy IDs and purposes; these
+identifiers have 1–63 characters, starting with a letter and containing
+only letters, digits, dots, underscores or hyphens. Versions range from 1
+through 2³²−1; a logical version is independent of a provider's native
+version (such as Vault's `vault:vN:…`). Provision dedicated, independently
+generated key material for each route, separate from raw use and unrelated
+policies. A new alias, version or Python backend object is not proof of a
+different key. Keep policy and purpose stable across deployments; the
+adapter checks these labels but provides neither per-row binding nor
+replay protection.
+
+For example, suppose an existing envelope deployment uses route v1 and
+your secret manager supplies two distinct persistent AES keys. Stage the
+new reader first, then activate writes only once every consumer can read
+both routes:
+
+```python
+from django_cryptic_fields import (
+    AESGCMBackend,
+    EnvelopeBackend,
+    EnvelopeLimits,
+    EnvelopeSuite,
+    KeyringSnapshot,
+    RouteIdentity,
+)
+
+v1 = RouteIdentity(EnvelopeSuite.AES_256_GCM, "invoices", 1)
+v2 = RouteIdentity(EnvelopeSuite.AES_256_GCM, "invoices", 2)
+current = KeyringSnapshot(active=v1, routes={v1: "old"})
+staged = current.stage(v2, "new")
+backends = {
+    "old": AESGCMBackend(app_secrets.invoice_v1_key_bytes),
+    "new": AESGCMBackend(app_secrets.invoice_v2_key_bytes),
+}
+
+# Reader-first release: still writes v1.
+reader = EnvelopeBackend(
+    keyring=staged, backends=backends, policy_id="billing", purpose="invoices",
+    limits=EnvelopeLimits(),
+)
+old_value = reader.encrypt(b"example")
+
+# Later release, after all readers (including workers) support v2.
+writer = EnvelopeBackend(
+    keyring=staged.activate(v2), backends=backends,
+    policy_id="billing", purpose="invoices",
+)
+assert writer.decrypt(old_value) == b"example"
+new_value = writer.encrypt(b"example")
+assert reader.decrypt(new_value) == b"example"
+```
+
+Snapshots are immutable and may contain at most 64 routes. Use a distinct
+configured backend alias and object per route. Staging and activation return
+new snapshots and do not mutate a running adapter. The example is not an
+automatic fleet rollout, key retirement or data migration. Retain the old
+read routes and keys for stored values and backups; apply the AES-GCM
+[per-key usage budget](#local-aes-256-gcm) to all writes under that key.
+Existing raw Fernet, Vault and application-specific legacy ciphertexts
+remain outside the envelope format; migration and legacy reading are the
+consumer's responsibility.
+
+**Limits.** `EnvelopeLimits` defaults to 1 MiB per application plaintext
+(`max_plaintext_bytes`), 2 MiB per complete envelope (`max_token_bytes`),
+256 items (`max_batch_items`), and 8 MiB each for total batch input and
+returned output (`max_batch_bytes`). The respective configurable ceilings
+are 16 MiB, 32 MiB, 1024 and 64 MiB. All four settings must be positive
+integers. Native backend limits also apply. Batch processing validates the
+locally checkable sizes, routes, native formats and provider request limits
+for every item and group before dispatch. Authentication and the sizes of
+some results can be checked only after backend work; these admission limits
+are not a provider-buffer or process-memory quota. Use the adapter's direct
+batch methods for bounded admission of a custom sequence. An enclosing
+`BackendRegistry` may materialize that sequence first; pass only already
+bounded, validated inputs when wrapping the adapter in another registry.
+
+The adapter returns complete results in input order or no result.
+Malformed/unknown envelopes and failed context checks raise
+`InvalidCiphertextError` on single-value reads; non-byte inputs raise
+`TypeError`, and plaintext exceeding the limits raises `ValueError`.
+Backend authentication and transport failures retain their native error
+contract, notably Vault permission and availability errors. For batches,
+use the existing `BatchOperationError` reason and original item indices.
+A failed or cancelled batch may have performed backend work and must not
+be automatically replayed.
 
 ## Vault Transit (optional)
 

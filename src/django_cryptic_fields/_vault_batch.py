@@ -12,6 +12,11 @@ from .errors import BackendUnavailableError, BatchFailureReason, BatchOperationE
 
 START = b'{"batch_input":['
 END = b"]}"
+_PLAINTEXT = b'{"plaintext":"'
+_CIPHERTEXT = b'{"ciphertext":"'
+_REFERENCE = b'","reference":"'
+_ROW_END = b'"}'
+_PREFIX_BYTES = 32 + 1  # UUID.hex + ":"
 MAX_BATCH_ITEMS = 1024
 MAX_BATCH_BYTES = 1024 * 1024
 DETAIL_STATUSES = frozenset({200, 400, 500})
@@ -49,7 +54,7 @@ class _Plan:
     prefix: str = field(repr=False)
 
     def __iter__(self) -> Iterator[VaultBatch]:
-        item_field = b'{"plaintext":"' if self.encrypt else b'{"ciphertext":"'
+        item_field = _PLAINTEXT if self.encrypt else _CIPHERTEXT
         rows: list[bytes] = []
         size = len(START) + len(END)
         for index, value in enumerate(self.values):
@@ -57,7 +62,7 @@ class _Plan:
             # reference need no JSON escaping. Feed exactly these bytes to HTTP.
             value_ascii = vault._encrypt_input(value).encode("ascii") if self.encrypt else value
             ref = f"{self.prefix}{index}".encode("ascii")
-            row = item_field + value_ascii + b'","reference":"' + ref + b'"}'
+            row = item_field + value_ascii + _REFERENCE + ref + _ROW_END
             if rows and (len(rows) >= self.item_limit or size + 1 + len(row) > self.byte_limit):
                 yield VaultBatch(
                     START + b",".join(rows) + END,
@@ -86,12 +91,15 @@ def snapshot(values: Sequence[bytes]) -> tuple[bytes, ...]:
     return tuple(values)
 
 
-def plan(values: Sequence[bytes], item_limit: int, byte_limit: int, encrypt: bool) -> _Plan:
-    frozen = snapshot(values)
-    prefix = uuid4().hex + ":"
-    item_field = b'{"plaintext":"' if encrypt else b'{"ciphertext":"'
-    framing = len(START + item_field + b'","reference":"' + b'"}' + END) + len(prefix)
-    for index, value in enumerate(frozen):
+def preflight(values: tuple[bytes, ...], byte_limit: int, encrypt: bool) -> None:
+    """Check all rows before dispatch, without constructing bodies or consuming a UUID.
+
+    The item count limits each *chunk*, not the input group. Once each single
+    row fits, the serializer can always split at a row boundary.
+    """
+    item_field = _PLAINTEXT if encrypt else _CIPHERTEXT
+    framing = len(START + item_field + _REFERENCE + _ROW_END + END) + _PREFIX_BYTES
+    for index, value in enumerate(values):
         if not isinstance(value, bytes):
             raise TypeError("Every batch item must be bytes.")
         # Check the final single-row frame before allocating Base64 or decoding a
@@ -101,7 +109,12 @@ def plan(values: Sequence[bytes], item_limit: int, byte_limit: int, encrypt: boo
             raise BatchOperationError((index,), reason=BatchFailureReason.OPERATION_FAILED)
         if not encrypt and not vault._is_native_token(value):
             raise BatchOperationError((index,), reason=BatchFailureReason.INVALID_CIPHERTEXT)
-    return _Plan(frozen, item_limit, byte_limit, encrypt, prefix)
+
+
+def plan(values: Sequence[bytes], item_limit: int, byte_limit: int, encrypt: bool) -> _Plan:
+    frozen = snapshot(values)
+    preflight(frozen, byte_limit, encrypt)
+    return _Plan(frozen, item_limit, byte_limit, encrypt, uuid4().hex + ":")
 
 
 def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
