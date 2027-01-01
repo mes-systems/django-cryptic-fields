@@ -14,6 +14,40 @@ An explicit envelope adapter adds an authenticated storage format and logical
 key routing. Django model fields, key management and migration tools are not
 included yet.
 
+## Choosing an encryption backend (post-quantum guidance)
+
+For new data requiring long-term confidentiality, prefer AES-256-GCM when
+following NIST guidance. NIST's [PQC FAQ](https://csrc.nist.gov/Projects/post-quantum-cryptography/faqs)
+says existing applications can continue using AES-128, AES-192 and AES-256,
+and recommends AES-256-GCM with a random IV as an option for PQC
+submissions. DCF recommends a 256-bit encryption key for additional margin;
+this is not a NIST requirement to retire AES-128.
+
+| Backend | Recommended use |
+| --- | --- |
+| [`AESGCMBackend`](#local-aes-256-gcm) | Preferred local backend for NIST-aligned algorithm selection. Use a dedicated random 32-byte key and enforce the per-key nonce usage budget below. |
+| [`VaultTransitBackend`](#vault-transit-optional) | Preferred when keys must stay in Vault. Ask the administrator to provision and verify the [`aes256-gcm96` Transit key type](https://developer.hashicorp.com/vault/docs/secrets/transit); the backend name alone does not determine the cipher. |
+| [`XChaCha20Poly1305Backend`](#local-xchacha20-poly1305) | Alternative for distributed local writers when NIST-approved algorithms are not required. Its 256-bit key is expected to resist quantum key search, and its 192-bit nonce makes random nonce generation practical. It is not a NIST-approved algorithm. |
+| `FernetBackend` | Use when compatibility with the [Fernet format](https://github.com/fernet/spec/blob/master/Spec.md) is needed. Its 32-byte secret is split into AES-128 and HMAC keys; prefer the 256-bit encryption options for new long-lived records. |
+
+Grover's algorithm gives an idealized quadratic speedup for exhaustive key
+search (roughly 2¹²⁸ quantum queries for a 256-bit key, versus 2⁶⁴ for a
+128-bit key). These are not estimates of practical attack cost or a guarantee
+of the authentication strength of a complete construction. NIST's FAQ
+explains why practical quantum search is much more constrained. See also
+[libsodium's AEAD guidance](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305)
+for the ChaCha constructions.
+
+AES is specified by [FIPS 197](https://csrc.nist.gov/pubs/fips/197/final) and
+GCM by [SP 800-38D](https://csrc.nist.gov/pubs/sp/800/38/d/final). Selecting
+these algorithms does not establish FIPS 140 validation or compliance for
+DCF or the application's cryptographic module. Protect random keys, their
+backups, key-establishment and transport mechanisms as well as ciphertext.
+RSA is not quantum-resistant, even when used to wrap a symmetric key; NIST
+standardizes [ML-KEM](https://csrc.nist.gov/pubs/fips/203/final) for
+post-quantum key establishment. DCF does not currently implement ML-KEM or
+provide a post-quantum TLS guarantee for Vault connections.
+
 ## Local development
 
 From a checkout, activate a virtual environment with pip 25.1+ and run:
@@ -39,7 +73,9 @@ The raw backend APIs keep their native ciphertext formats. Use the
 [envelope adapter](#dcf-v1-envelopes) only when your storage policy explicitly
 selects the DCF format.
 
-This example creates a **disposable** key for one process only:
+The following Fernet compatibility example creates a **disposable** key for
+one process only. See [backend selection](#choosing-an-encryption-backend-post-quantum-guidance)
+for recommendations for new data:
 
     from cryptography.fernet import Fernet
     from django_cryptic_fields import BackendRegistry, FernetBackend
