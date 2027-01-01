@@ -10,6 +10,7 @@ from typing import Protocol, TypeGuard, TypeVar
 from weakref import WeakSet
 
 from ._batch import async_batch, async_batch_values, batch_values, snapshot_batch, sync_batch
+from ._pqc_policy import check_strict_routes, force_nist_pqc_guidance
 from ._sync_gate import SyncGate
 from .errors import ConfigurationError
 
@@ -185,6 +186,8 @@ class BackendRegistry:
             raise ConfigurationError("Invalid backend name or empty backend mapping.")
         if not self._valid_name(default) or default not in copied:
             raise ConfigurationError("The default backend is not configured.")
+        if force_nist_pqc_guidance():
+            check_strict_routes(copied.values())
         if any(
             not callable(getattr(backend, "encrypt", None))
             or not callable(getattr(backend, "decrypt", None))
@@ -212,7 +215,14 @@ class BackendRegistry:
     def _valid_name(name: object) -> bool:
         return isinstance(name, str) and _NAME.fullmatch(name) is not None
 
+    def _check_strict_routes(self) -> None:
+        # All permitted built-ins natively support async; a threaded adapter here
+        # represents an application extension, not an additional permitted type.
+        check_strict_routes(self._backends.values())
+
     def _resolve(self, backend: str | None) -> AsyncCryptoBackend:
+        if force_nist_pqc_guidance():
+            self._check_strict_routes()
         name = self._default if backend is None else backend
         if not self._valid_name(name) or name not in self._backends:
             raise ConfigurationError("The requested backend is not configured.")

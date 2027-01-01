@@ -3,6 +3,7 @@
 from ._envelope import EnvelopeBackend, EnvelopeLimits
 from ._envelope_codec import EnvelopeSuite, RouteIdentity
 from ._keyring import KeyringSnapshot
+from ._pqc_policy import InsecureFallbacks
 from .aead import AESGCMBackend
 from .core import (
     AsyncBatchCryptoBackend,
@@ -39,6 +40,7 @@ __all__ = [
     "EnvelopeLimits",
     "EnvelopeSuite",
     "FernetBackend",
+    "InsecureFallbacks",
     "InvalidCiphertextError",
     "KeyringSnapshot",
     "RetryableTransportError",

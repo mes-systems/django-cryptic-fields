@@ -1,26 +1,97 @@
 """Loaded on first Transit operation only. No process-global environment credentials."""
 
+import ssl
 from collections.abc import Callable
+from typing import Any
 
 from hvac.adapters import RawAdapter
 from hvac.api.auth_methods import AppRole
 from hvac.api.secrets_engines import Transit
-from requests import Response, Session
+from requests import PreparedRequest, Response, Session
+from requests.adapters import HTTPAdapter
 from requests.exceptions import ConnectionError, RequestException, SSLError, Timeout
 
-from ._vault_batch import DETAIL_STATUSES, VaultBatch, parse
+from . import _vault_pqc
+from ._pqc_tls import strict_tls_context
+from ._vault_batch import DETAIL_STATUSES, VaultBatch, _unique_pairs, parse
 from .errors import BackendUnavailableError, BatchFailureReason, RetryableTransportError
 from .vault import VaultAppRole, VaultProfile, _credential
 
 
-def _read_response(send: Callable[[], Response], section: str) -> dict[str, object]:
+class _StrictAdapter(HTTPAdapter):
+    """Requests 2.32.5+: key the private pool on our already configured context."""
+
+    def __init__(self, context: ssl.SSLContext, verify: str | bool, profile: VaultProfile) -> None:
+        self._profile = profile
+        self._context = context
+        self._verify = verify
+        super().__init__()
+
+    def _check(self, url: str | None, verify: object, cert: object) -> None:
+        VaultProfile._require_current_policy(self._profile)
+        if (
+            url is None
+            or not url.lower().startswith("https://")
+            or type(verify) is not type(self._verify)
+            or verify != self._verify
+            or cert is not None
+        ):
+            raise SSLError("Unexpected strict Vault transport settings.")
+
+    def build_connection_pool_key_attributes(
+        self, request: PreparedRequest, verify: Any, cert: Any = None
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        self._check(request.url, verify, cert)
+        host, _ = super().build_connection_pool_key_attributes(request, verify, cert)
+        # Discard ALL per-request trust/key material. Do not mix our policy with
+        # Requests' default SSLContext or load another CA on the pooled context.
+        return host, {"ssl_context": self._context, "cert_reqs": ssl.CERT_REQUIRED}
+
+    def cert_verify(self, conn: Any, url: str, verify: Any, cert: Any) -> None:
+        # The base method mutates the selected pool (CA paths, cert_reqs) *after*
+        # lookup. Trust is already bound to this profile's context, never per-call.
+        self._check(url, verify, cert)
+
+    def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> Any:
+        raise SSLError("Proxies are not supported by strict Vault transport.")
+
+
+class _LoopbackHTTPAdapter(HTTPAdapter):
+    """The exception is a literal, pinned loopback HTTP origin, never a proxy."""
+
+    def __init__(self, profile: VaultProfile) -> None:
+        self._profile = profile
+        super().__init__()
+
+    def build_connection_pool_key_attributes(
+        self, request: PreparedRequest, verify: Any, cert: Any = None
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        VaultProfile._require_current_policy(self._profile)
+        if (
+            request.url is None
+            or not self._profile._matches_loopback_origin(request.url)
+            or verify is not True
+            or cert is not None
+        ):
+            raise SSLError("Unexpected loopback Vault transport settings.")
+        return super().build_connection_pool_key_attributes(request, verify, cert)
+
+    def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> Any:
+        raise SSLError("Proxies are not supported by strict Vault transport.")
+
+
+def _read_response(
+    send: Callable[[], Response], section: str, *, strict: bool = False
+) -> dict[str, object]:
     # Non-200 responses are never interpreted as application data. Discard remote
     # bodies, URLs and SDK exceptions; they may contain request-specific secrets.
     retryable = False
     try:
         with send() as response:
             if response.status_code == 200:
-                body = response.json()
+                body = response.json(object_pairs_hook=_unique_pairs) if strict else response.json()
+                if strict and isinstance(body, dict) and body.get("errors", []) != []:
+                    raise ValueError("Invalid Vault response.")
                 data = body.get(section) if isinstance(body, dict) else None
                 if isinstance(data, dict):
                     return data
@@ -29,7 +100,7 @@ def _read_response(send: Callable[[], Response], section: str) -> dict[str, obje
         pass
     except (Timeout, ConnectionError):
         retryable = True
-    except (OSError, RequestException, ValueError):
+    except (OSError, RequestException, ValueError, RecursionError):
         pass
     if retryable:
         raise RetryableTransportError("Vault is temporarily unavailable.")
@@ -38,10 +109,28 @@ def _read_response(send: Callable[[], Response], section: str) -> dict[str, obje
 
 class VaultHTTP:
     def __init__(self, profile: VaultProfile) -> None:
+        VaultProfile._require_current_policy(profile)
+        self.profile = profile
         session = Session()
         session.trust_env = False
         # hvac takes verify from a supplied session ahead of the adapter keyword.
         session.verify = profile.ca_bundle or True
+        if profile._strict_pqc:
+            if profile._uses_plaintext:
+                # The CA bundle is inapplicable to this explicit HTTP origin.
+                # Preserve verify=True, and deny any request to another origin.
+                session.verify = True
+                loopback = _LoopbackHTTPAdapter(profile)
+                session.mount("http://", loopback)
+                session.mount("https://", loopback)
+            else:
+                strict = _StrictAdapter(
+                    strict_tls_context(profile.ca_bundle, fallbacks=profile._pqc_fallbacks),
+                    session.verify,
+                    profile,
+                )
+                session.mount("https://", strict)
+                session.mount("http://", strict)  # deny plaintext before any request is sent
         self.adapter = RawAdapter(
             base_uri=profile.address,
             session=session,
@@ -63,6 +152,7 @@ class VaultHTTP:
         self.adapter.token = token
 
     def login(self, role: VaultAppRole) -> tuple[str, int]:
+        VaultProfile._require_current_policy(self.profile)
         approle = self.approle
         if approle is None:
             raise BackendUnavailableError("Vault AppRole is not configured.")
@@ -74,6 +164,7 @@ class VaultHTTP:
                 use_token=False,
             ),
             "auth",
+            strict=self.profile._strict_pqc,
         )
         token, duration = auth.get("client_token"), auth.get("lease_duration")
         if (
@@ -85,24 +176,76 @@ class VaultHTTP:
             raise BackendUnavailableError("Vault returned an invalid AppRole lease.")
         return token, duration
 
+    def _metadata(self, path: str) -> dict[str, object]:
+        retryable = False
+        try:
+            with self.adapter.get(
+                url=path, stream=True, headers={"Accept-Encoding": "identity"}
+            ) as response:
+                if response.status_code == 200 and response.headers.get(
+                    "Content-Encoding", ""
+                ).lower() in ("", "identity"):
+                    raw = bytearray()
+                    for part in response.iter_content(chunk_size=64 * 1024):
+                        if len(raw) + len(part) > _vault_pqc.METADATA_LIMIT:
+                            break
+                        raw.extend(part)
+                    else:
+                        return _vault_pqc.metadata_data(bytes(raw))
+                retryable = response.status_code in {429, 502, 503, 504}
+        except SSLError:
+            pass
+        except (Timeout, ConnectionError):
+            retryable = True
+        except (OSError, RequestException, ValueError):
+            pass
+        if retryable:
+            raise RetryableTransportError("Vault is temporarily unavailable.")
+        raise BackendUnavailableError("Vault key metadata could not be verified.")
+
+    def approved_key_version(
+        self, mount: str, key: str, versions: frozenset[int] = frozenset()
+    ) -> int:
+        VaultProfile._require_current_policy(self.profile)
+        if not self.profile._strict_pqc:
+            raise BackendUnavailableError("Strict Vault transport is required.")
+        path = f"/v1/{mount}/keys/{key}"
+        latest = _vault_pqc.approved_latest(self._metadata(path), key)
+        for version in _vault_pqc.historical_versions(versions, latest):
+            _vault_pqc.approve_version(self._metadata(f"{path}/{version}"), key, version)
+        return latest
+
     def call(self, mount: str, key: str, value: str, encrypt: bool) -> str:
+        VaultProfile._require_current_policy(self.profile)
+        strict = self.profile._strict_pqc
+        pinned = None
+        if strict:
+            versions = frozenset() if encrypt else frozenset({_vault_pqc.ciphertext_version(value)})
+            pinned = self.approved_key_version(mount, key, versions)
         if encrypt:
             data = _read_response(
-                lambda: self.transit.encrypt_data(name=key, plaintext=value, mount_point=mount),
+                lambda: self.transit.encrypt_data(
+                    name=key, plaintext=value, mount_point=mount, key_version=pinned
+                ),
                 "data",
+                strict=strict,
             )
             result = data.get("ciphertext")
         else:
             data = _read_response(
                 lambda: self.transit.decrypt_data(name=key, ciphertext=value, mount_point=mount),
                 "data",
+                strict=strict,
             )
             result = data.get("plaintext")
         if not isinstance(result, str):
             raise BackendUnavailableError("Vault returned invalid Transit data.")
+        if encrypt and pinned is not None:
+            _vault_pqc.require_ciphertext_version(result, pinned, data.get("key_version"))
         return result
 
     def batch(self, mount: str, key: str, batch: VaultBatch) -> list[bytes]:
+        VaultProfile._require_current_policy(self.profile)
         op = "encrypt" if batch.encrypt else "decrypt"
         retryable = False
         try:

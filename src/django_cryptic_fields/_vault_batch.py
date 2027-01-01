@@ -30,6 +30,7 @@ class VaultBatch:
     count: int
     prefix: str = field(repr=False)
     encrypt: bool
+    key_version: int | None = None
 
     @property
     def indices(self) -> tuple[int, ...]:
@@ -52,9 +53,11 @@ class _Plan:
     byte_limit: int
     encrypt: bool
     prefix: str = field(repr=False)
+    key_version: int | None
 
     def __iter__(self) -> Iterator[VaultBatch]:
         item_field = _PLAINTEXT if self.encrypt else _CIPHERTEXT
+        end = _row_end(self.encrypt, self.key_version)
         rows: list[bytes] = []
         size = len(START) + len(END)
         for index, value in enumerate(self.values):
@@ -62,7 +65,7 @@ class _Plan:
             # reference need no JSON escaping. Feed exactly these bytes to HTTP.
             value_ascii = vault._encrypt_input(value).encode("ascii") if self.encrypt else value
             ref = f"{self.prefix}{index}".encode("ascii")
-            row = item_field + value_ascii + _REFERENCE + ref + _ROW_END
+            row = item_field + value_ascii + _REFERENCE + ref + end
             if rows and (len(rows) >= self.item_limit or size + 1 + len(row) > self.byte_limit):
                 yield VaultBatch(
                     START + b",".join(rows) + END,
@@ -70,6 +73,7 @@ class _Plan:
                     len(rows),
                     self.prefix,
                     self.encrypt,
+                    self.key_version,
                 )
                 rows = []
                 size = len(START) + len(END)
@@ -82,6 +86,7 @@ class _Plan:
                 len(rows),
                 self.prefix,
                 self.encrypt,
+                self.key_version,
             )
 
 
@@ -91,14 +96,26 @@ def snapshot(values: Sequence[bytes]) -> tuple[bytes, ...]:
     return tuple(values)
 
 
-def preflight(values: tuple[bytes, ...], byte_limit: int, encrypt: bool) -> None:
+def _row_end(encrypt: bool, key_version: int | None) -> bytes:
+    if key_version is None:
+        return _ROW_END
+    if not encrypt or type(key_version) is not int or not 1 <= key_version <= 2**31 - 1:
+        raise BackendUnavailableError("Invalid pinned Transit key version.")
+    return b'","key_version":' + str(key_version).encode("ascii") + b"}"
+
+
+def preflight(
+    values: tuple[bytes, ...], byte_limit: int, encrypt: bool, key_version: int | None = None
+) -> None:
     """Check all rows before dispatch, without constructing bodies or consuming a UUID.
 
     The item count limits each *chunk*, not the input group. Once each single
     row fits, the serializer can always split at a row boundary.
     """
     item_field = _PLAINTEXT if encrypt else _CIPHERTEXT
-    framing = len(START + item_field + _REFERENCE + _ROW_END + END) + _PREFIX_BYTES
+    framing = (
+        len(START + item_field + _REFERENCE + _row_end(encrypt, key_version) + END) + _PREFIX_BYTES
+    )
     for index, value in enumerate(values):
         if not isinstance(value, bytes):
             raise TypeError("Every batch item must be bytes.")
@@ -111,10 +128,16 @@ def preflight(values: tuple[bytes, ...], byte_limit: int, encrypt: bool) -> None
             raise BatchOperationError((index,), reason=BatchFailureReason.INVALID_CIPHERTEXT)
 
 
-def plan(values: Sequence[bytes], item_limit: int, byte_limit: int, encrypt: bool) -> _Plan:
+def plan(
+    values: Sequence[bytes],
+    item_limit: int,
+    byte_limit: int,
+    encrypt: bool,
+    key_version: int | None = None,
+) -> _Plan:
     frozen = snapshot(values)
-    preflight(frozen, byte_limit, encrypt)
-    return _Plan(frozen, item_limit, byte_limit, encrypt, uuid4().hex + ":")
+    preflight(frozen, byte_limit, encrypt, key_version)
+    return _Plan(frozen, item_limit, byte_limit, encrypt, uuid4().hex + ":", key_version)
 
 
 def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -180,6 +203,10 @@ def parse(batch: VaultBatch, status: int, raw: bytes) -> list[bytes]:
             raise batch.fail(BatchFailureReason.INVALID_RESULT)
         value = None
         try:
+            if batch.key_version is not None:
+                from ._vault_pqc import require_ciphertext_version
+
+                require_ciphertext_version(wire_value, batch.key_version, row.get("key_version"))
             value = (
                 vault._encrypt_output(wire_value)
                 if batch.encrypt

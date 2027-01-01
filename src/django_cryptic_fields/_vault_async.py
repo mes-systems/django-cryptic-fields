@@ -12,7 +12,7 @@ from .errors import BackendUnavailableError, ConfigurationError, RetryableTransp
 
 if TYPE_CHECKING:
     from ._vault_async_http import VaultAsyncHTTP
-    from ._vault_batch import VaultBatch
+    from ._vault_batch import VaultBatch, _Plan
     from ._vault_http import VaultHTTP
 
 
@@ -199,6 +199,7 @@ class LoopClient:
         lease = None
         abandoned = True
         try:
+            vault.VaultProfile._require_current_policy(self.profile)
             lease = vault._lease(now, *(await client.login(role)))
             abandoned = False
         except RetryableTransportError:
@@ -242,6 +243,7 @@ class LoopClient:
             token = self.profile.token
         async with _locked(self.state):
             self._checked()
+        vault.VaultProfile._require_current_policy(self.profile)
         return transport, token
 
     async def call(self, mount: str, key: str, value: str, encrypt: bool) -> str:
@@ -274,6 +276,7 @@ class LoopClient:
 
 @asynccontextmanager
 async def _borrow(profile: vault.VaultProfile) -> AsyncGenerator[LoopClient, None]:
+    vault.VaultProfile._require_current_policy(profile)
     state = vault._clients
     loop = asyncio.get_running_loop()
     handoff: asyncio.Task[None] | None = None
@@ -329,6 +332,35 @@ async def batch_call(
 ) -> list[bytes]:
     async with _borrow(profile) as client:
         return await client.batch(mount, key, body)
+
+
+async def strict_batch_call(
+    profile: vault.VaultProfile,
+    mount: str,
+    key: str,
+    frozen: _Plan,
+    versions: frozenset[int],
+) -> list[bytes]:
+    # Hold a single active borrow through metadata and every chunk. Never switch
+    # a rotated AppRole token or return the owner to the pool between requests.
+    vault.VaultProfile._require_strict(profile)
+    async with _borrow(profile) as client:
+        transport, token = await client._transport()
+        approved = await transport.approved_key_version(mount, key, token, versions)
+        if frozen.encrypt:
+            try:
+                frozen = await asyncio.wait_for(
+                    asyncio.to_thread(vault._pin_plan, frozen, approved), profile.timeout
+                )
+            except asyncio.TimeoutError:
+                raise RetryableTransportError("Timed out planning a Vault batch.") from None
+        result: list[bytes] = []
+        for batch in frozen:
+            # Check reset/close after each await just as normal per-chunk calls do.
+            async with _locked(client.state):
+                client._checked()
+            result.extend(await transport.batch(mount, key, batch, token))
+        return result
 
 
 async def close(profile: vault.VaultProfile | None) -> None:
