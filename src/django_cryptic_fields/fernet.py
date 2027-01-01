@@ -1,5 +1,6 @@
 """Fernet compatibility using the maintained cryptography implementation."""
 
+from asyncio import to_thread
 from base64 import b64decode, urlsafe_b64encode
 from binascii import Error as Base64Error
 
@@ -51,3 +52,10 @@ class FernetBackend:
             return self._fernet.decrypt(ciphertext)
         except InvalidToken:
             raise InvalidCiphertextError("Invalid Fernet ciphertext.") from None
+
+    async def aencrypt(self, plaintext: bytes) -> bytes:
+        """Run the thread-safe Fernet operation off the event loop."""
+        return await to_thread(self.encrypt, plaintext)
+
+    async def adecrypt(self, ciphertext: bytes) -> bytes:
+        return await to_thread(self.decrypt, ciphertext)

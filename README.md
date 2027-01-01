@@ -8,7 +8,8 @@
 
 An unpublished, early encryption-backend foundation for Django applications.
 This slice provides explicit named backend routing and standard Fernet
-encryption for bytes, plus an optional Vault Transit backend.
+encryption for bytes, plus an optional Vault Transit backend. The bytes API
+has synchronous and asynchronous entry points.
 It does not provide Django model fields, an automatic storage format, key
 rotation tooling, or a migration engine yet.
 
@@ -65,6 +66,59 @@ does not require Django settings at import time. Do not point it at
 existing encrypted database columns until explicit format compatibility,
 key inventory, backups, and your migration plan are verified.
 
+## Async bytes API (ASGI)
+
+In an async Django view or other asyncio application, use
+`await registry.aencrypt(data, backend=...)` and
+`await registry.adecrypt(data, backend=...)`. They use the same trusted backend
+selection, byte format and error contract as `encrypt` and `decrypt`. The
+optional `backend=` override works the same way. Existing ciphertext can be
+read in either mode with the same backend and key. This is format compatibility,
+not a promise that separate encryptions yield equal tokens.
+
+For example, a sync producer and an async consumer can share encrypted values
+using the same disposable local registry:
+
+```python
+import asyncio
+
+from cryptography.fernet import Fernet
+from django_cryptic_fields import BackendRegistry, FernetBackend
+
+# Disposable demo only. In an application reuse the configured registry and key.
+cipher = BackendRegistry({"local": FernetBackend(Fernet.generate_key())}, default="local")
+written_sync = cipher.encrypt(b"example")
+
+
+async def exchange(written_sync: bytes) -> bytes:
+    assert await cipher.adecrypt(written_sync, backend="local") == b"example"
+    return await cipher.aencrypt(b"example", backend="local")
+
+
+# Standalone demo. In an async view, await the coroutine instead.
+written_async = asyncio.run(exchange(written_sync))
+assert cipher.decrypt(written_async) == b"example"
+```
+
+Async Fernet calls run in worker threads and need no Vault extra. A custom backend
+can keep its `CryptoBackend` implementation. If it provides both async methods
+as well, it satisfies the optional `AsyncCryptoBackend` protocol and the registry
+uses those methods directly. An async-only object is not a registry backend.
+For a sync-only backend, the registry runs async calls in a worker and serializes
+access to that backend instance, including through aliases of the same registry.
+Reuse one registry and do not call a non-thread-safe backend separately or share
+it across independent registries. The fallback is not for APIs that require a
+specific thread. Heavy sync traffic can delay async work on the same legacy
+backend; there is no cross-mode fairness guarantee.
+
+Cancelling a queued fallback call before dispatch drops it. Once the thread has
+started the operation, cancelling the coroutine does not stop that thread or undo
+its work. This fallback calls the **same backend**, not a substitute after failure.
+
+These methods operate on one byte value at a time. This package slice does not
+provide Django model fields, change ORM hooks such as `from_db_value`, or
+implicitly group operations on model load or save.
+
 ## Vault Transit (optional)
 
 Install the `vault` extra. Configure your Vault administrator to provision a
@@ -89,37 +143,105 @@ secret manager; neither is inferred from the machine. For example, with
 The bytes are native `vault:vN:…` ciphertext (default key template), not a
 DCF envelope. Select the backend, mount, namespace and key from trusted
 configuration; never from an input value. This backend passes bytes via
-standard Base64 to the [Transit API](https://developer.hashicorp.com/vault/api-docs/secret/transit)
-using [hvac](https://python-hvac.org/en/stable/usage/secrets_engines/transit.html).
+standard Base64 to the [Transit API](https://developer.hashicorp.com/vault/api-docs/secret/transit).
+It uses [hvac](https://python-hvac.org/en/stable/usage/secrets_engines/transit.html)
+with Requests for synchronous calls, and native HTTPX for asynchronous calls.
+Both transports are included in the `vault` extra.
 It does not fetch key material. Ciphertexts remain readable across an
 administrator's native rotation only while Vault permits those key versions.
 Plan backup, restore and version retention before storing durable values.
 
 **Connections.** Supply an HTTPS origin (no path or trailing slash); TLS
-verification is mandatory. The default uses the Requests trust bundle.
+verification is mandatory. The default uses the transport’s default CA bundle.
 For private PKI, pass the absolute path to the CA bundle. Direct requests
 only: no ambient proxy credentials, client certificates, or redirects.
 Point to a serving endpoint, not a standby that sends 307. The configurable
-`timeout` applies to connect and read inactivity, not end-to-end wall time.
-No automatic operation replay, alternate backends, key lookup, or writes on failure.
+`timeout` sets connect and read inactivity limits for sync calls; the async
+transport bounds waiting for transport startup or handoff and applies a timeout
+around each HTTP POST. AppRole login and Transit are separate HTTP requests,
+so this is not an end-to-end deadline. DCF does not retry the operation or switch backends on
+failure. A failure after dispatch does not prove Vault did not process it.
 Malformed Vault ciphertext raises `InvalidCiphertextError`. A refusal from
 Vault is not assumed to be data corruption: failed permissions, TLS,
 unexpected responses, and malformed remote data raise `BackendUnavailableError`;
 selected availability errors raise its subclass `RetryableTransportError`.
 
 Profiles with the same address, namespace, authentication settings, CA and timeout
-share a process-local pool across backend instances and keys. No connections or
-optional packages are needed at construction. Each active request borrows
-its own session. The process caps a profile at eight sessions total (idle,
-active, opening, or closing). When busy, it fails immediately with a
-`RetryableTransportError` without attempting another connection. There can
-be at most 32 retained profiles per process; exceeding this fixed budget
-raises `ConfigurationError`. Use stable profiles, not one per request, and
-close unused ones. On shutdown or credential
-rotation call `close_vault_clients(profile)` (from the same module): idle
-sessions are closed and in-flight sessions retire on return. Replace old
-backends with newly configured ones; clearing a pool does not revoke a
-token. The child of a fork starts a new pool.
+share a process-local pool across backend instances and keys. No connections
+open at construction. Each sync request borrows its own session. Async requests
+reuse a transport on the calling event loop, not a sync session in a worker.
+The eight-slot limit per profile is shared across both modes; a busy pool raises
+`RetryableTransportError` without retrying the operation. There can be at most
+32 retained profiles per process; exceeding this fixed budget raises
+`ConfigurationError`. Use stable profiles, not one per request. A forked child
+starts a new pool.
+
+**Async lifecycle.** Use the same `VaultTransitBackend` and your deployment’s
+existing static token or AppRole configuration. Create the registry during
+application startup and keep it in worker application state. This helper belongs
+inside a lifespan-capable ASGI wrapper, once per serving event loop. Django’s
+stock `get_asgi_application()` only handles HTTP; it does not call this helper.
+Without a lifespan wrapper, use deployment-owned async startup and shutdown
+hooks on the same serving loop, not `AppConfig.ready()` or per-request cleanup.
+Let requests and tasks using the registry drain before leaving the context:
+
+```python
+from contextlib import asynccontextmanager
+
+from django_cryptic_fields import BackendRegistry
+from django_cryptic_fields.vault import (
+    VaultProfile,
+    VaultTransitBackend,
+    aclose_vault_clients,
+)
+
+
+@asynccontextmanager
+async def vault_lifespan(app_secrets):
+    # All settings and secrets come from deployment, not from an HTTP request.
+    profile = VaultProfile(
+        address=app_secrets.vault_address,
+        token=app_secrets.vault_token,
+        ca_bundle=app_secrets.vault_ca_bundle,
+    )
+    registry = BackendRegistry(
+        {"vault": VaultTransitBackend(profile, key="invoices")}, default="vault"
+    )
+    try:
+        yield registry  # Expose it to async request handlers.
+    finally:
+        # On this same loop, before it stops; a cleanup timeout propagates.
+        await aclose_vault_clients(profile)
+
+
+async def encrypt_payload(registry: BackendRegistry, payload: bytes) -> bytes:
+    return await registry.aencrypt(payload)
+```
+
+Await `aclose_vault_clients(profile)` on **each owning loop** before it stops.
+It drains and closes async transports for that profile on the current loop;
+omit the profile to close all async transports on that loop. It is not a
+process-wide reset of credentials or a replacement for sync-session cleanup.
+The example makes one cleanup attempt and lets errors propagate. If the wait
+exceeds the profile timeout, `RetryableTransportError` means cleanup may still
+be running on that loop. In production, handle this inside your async shutdown
+hook, before reporting the lifecycle result or stopping the loop. Await cleanup
+again on that loop within your deployment's shutdown deadline. If the deadline
+expires or cleanup fails, surface that failure; do not resend a Transit
+operation or treat a timed-out cleanup as proof the transport closed. If the transport's
+close itself fails, subsequent owner-loop cleanup reports `BackendUnavailableError`
+and its slot stays quarantined for that loop's lifetime. Do not retry Transit
+on it or count that shutdown as successful; drain the worker and restart it.
+Cancellation after a request has been sent cannot undo work on Vault. A shared
+AppRole login may finish for another caller after one waiter is cancelled.
+
+`close_vault_clients(profile)` is a synchronous, process-wide reset for that
+profile, suitable for synchronous shutdown or credential rotation. It clears
+cached authentication state, retires sync sessions and asks owning loops to
+retire async transports; it does not wait for those async transports to close
+or revoke Vault tokens. Call it from synchronous code, not directly on the
+serving event loop, and still await owner-loop cleanup at ASGI shutdown.
+On rotation, replace the old backends with newly configured ones.
 
 **AppRole.** Instead of a static token, configure exactly one AppRole. Use
 [Vault AppRole](https://developer.hashicorp.com/vault/docs/auth/approle) with a
@@ -137,9 +259,10 @@ client does not unwrap, renew, or revoke credentials.
         ca_bundle="/etc/service/vault-ca.pem",
     )
 
-Client construction does not log in. The first call uses one login per
-profile. An active caller reauthenticates 30 seconds before the token's
-lease expires (halfway through leases shorter than one minute); no background
+Client construction does not log in. Sync and async calls share the same token
+lease and coordinate AppRole login per profile. An active caller reauthenticates
+30 seconds before the token's lease expires (halfway through leases shorter
+than one minute); no background
 worker is started. Admitted concurrent callers wait at most twice the profile
 timeout for the shared login, without starting their own request to authenticate.
 A failed login fails closed and puts later calls into a per-profile backoff

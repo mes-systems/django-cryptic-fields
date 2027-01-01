@@ -43,7 +43,7 @@ jobs:
           if [ "$EDGE" = minimum ]; then
             # Installation floors, not deployment recommendations. The latest edge
             # resolves directly against the wheel's Python-specific requirements.
-            printf '%s\n' 'Django==5.2' 'cryptography==51.0.0' 'hvac==2.4.0' 'requests==2.32.5' > "$RUNNER_TEMP/floors.txt"
+            printf '%s\n' 'Django==5.2' 'cryptography==51.0.0' 'hvac==2.4.0' 'requests==2.32.5' 'httpx==0.28.1' > "$RUNNER_TEMP/floors.txt"
             set -- "$@" --constraint "$RUNNER_TEMP/floors.txt"
           fi
           "$py" -m pip install --only-binary=cryptography "$@"
@@ -63,6 +63,7 @@ jobs:
           suites = (
               "test_vault_http.TransitHTTPTests",
               "test_vault.PoolTests",
+              "test_vault_async",
               "test_vault_approle.AppRoleConfigurationTests",
               "test_vault_approle.AppRoleHTTPTests",
           )

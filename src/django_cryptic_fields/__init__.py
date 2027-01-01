@@ -1,6 +1,6 @@
 """Public bytes API for django-cryptic-fields."""
 
-from .core import BackendRegistry, CryptoBackend
+from .core import AsyncCryptoBackend, BackendRegistry, CryptoBackend
 from .errors import (
     BackendUnavailableError,
     ConfigurationError,
@@ -11,6 +11,7 @@ from .errors import (
 from .fernet import FernetBackend
 
 __all__ = [
+    "AsyncCryptoBackend",
     "BackendRegistry",
     "BackendUnavailableError",
     "ConfigurationError",

@@ -1,5 +1,6 @@
 """Live TLS fixture. Discovery is opt-in; running this file directly requires a pass."""
 
+import asyncio
 import os
 import secrets
 import socket
@@ -15,6 +16,7 @@ from django_cryptic_fields.vault import (
     VaultAppRole,
     VaultProfile,
     VaultTransitBackend,
+    aclose_vault_clients,
     close_vault_clients,
 )
 
@@ -183,6 +185,30 @@ path "transit/decrypt/invoices" { capabilities = ["update"] }
                         self.assertEqual(backend.decrypt(backend.encrypt(value)), value)
                         clock.return_value += 90
                         self.assertEqual(backend.decrypt(backend.encrypt(value)), value)
+
+                        async def cross_transport():
+                            native = VaultTransitBackend(profile, key="invoices")
+                            try:
+                                # Two uses per token: one sync and one native async, both
+                                # directions, with a new lease between the two round-trips.
+                                clock.return_value += 90
+                                encrypted = await native.aencrypt(value)
+                                self.assertEqual(
+                                    await asyncio.to_thread(native.decrypt, encrypted), value
+                                )
+                                clock.return_value += 90
+                                encrypted = await asyncio.to_thread(native.encrypt, value)
+                                self.assertEqual(await native.adecrypt(encrypted), value)
+                                untrusted = VaultTransitBackend(
+                                    VaultProfile(address=origin, token=token), key="invoices"
+                                )
+                                with self.assertRaises(BackendUnavailableError) as denied:
+                                    await untrusted.aencrypt(value)
+                                self.assertIs(type(denied.exception), BackendUnavailableError)
+                            finally:
+                                await aclose_vault_clients()
+
+                        asyncio.run(cross_transport())
                 finally:
                     try:
                         close_vault_clients()
