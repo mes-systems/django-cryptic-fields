@@ -1,6 +1,7 @@
 from typing import assert_type
 
 from django_cryptic_fields import (
+    AESGCMBackend,
     AsyncBatchCryptoBackend,
     AsyncCryptoBackend,
     BackendRegistry,
@@ -15,6 +16,11 @@ def batch_capabilities(
     backend: VaultTransitBackend,
 ) -> tuple[BatchCryptoBackend, AsyncBatchCryptoBackend]:
     return backend, backend
+
+
+def aes_registry(raw_key: bytes) -> BackendRegistry:
+    backend: AsyncCryptoBackend = AESGCMBackend(key=raw_key)
+    return BackendRegistry({"aes": backend}, default="aes")
 
 
 def use_registry(key: bytes, plaintext: bytes) -> None:

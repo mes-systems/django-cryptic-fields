@@ -1,5 +1,6 @@
 """Public bytes API for django-cryptic-fields."""
 
+from .aead import AESGCMBackend
 from .core import (
     AsyncBatchCryptoBackend,
     AsyncCryptoBackend,
@@ -19,6 +20,7 @@ from .errors import (
 from .fernet import FernetBackend
 
 __all__ = [
+    "AESGCMBackend",
     "AsyncBatchCryptoBackend",
     "AsyncCryptoBackend",
     "BackendRegistry",

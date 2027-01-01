@@ -7,9 +7,8 @@
 [![Django 5.2, 6.0, 6.1](https://img.shields.io/badge/Django-5.2%20%7C%206.0%20%7C%206.1-092E20)](#local-development)
 
 An unpublished, early encryption-backend foundation for Django applications.
-This slice provides explicit named backend routing and standard Fernet
-encryption for bytes, plus an optional Vault Transit backend. The bytes API
-has synchronous and asynchronous entry points.
+Choose a named backend for synchronous or asynchronous byte operations:
+local Fernet, local AES-256-GCM, or optional Vault Transit.
 It does not provide Django model fields, an automatic storage format, key
 rotation tooling, or a migration engine yet.
 
@@ -53,18 +52,42 @@ not treat that timestamp as confidential, or use these random tokens as
 lookup keys.
 
 Callers choose a configured backend via trusted policy, optionally with
-the keyword argument "backend". Tokens here are raw Fernet bytes without any
-backend or key identifier; persist the backend choice separately if using
-more than one. There is no prefix sniffing or backend fallback. Empty
+the keyword argument `backend`. Fernet still returns standard Fernet tokens.
+Neither local format identifies the backend or key: keep that association
+separately in trusted configuration or metadata. There is no prefix
+sniffing, trial decryption, or backend fallback. Empty
 plaintext is encrypted as bytes, not used as a null sentinel. Invalid or
 wrong-key ciphertext raises "InvalidCiphertextError" without a plaintext
 fallback. Configuration mistakes raise "ConfigurationError". Do not log
 keys or either form of application data.
 
-The local adapter depends on cryptography, never connects to Vault, and
-does not require Django settings at import time. Do not point it at
-existing encrypted database columns until explicit format compatibility,
-key inventory, backups, and your migration plan are verified.
+The local backends use cryptography, never connect to Vault, and do not
+require Django settings at import time. Before pointing one at existing
+encrypted columns, verify the format, key inventory, backups and migration plan.
+
+### Local AES-256-GCM
+
+Use `AESGCMBackend` with a dedicated, randomly generated key of exactly 32
+**raw bytes**. Provision it once in your secret store, not at application
+startup; a password, Base64 text or Fernet key is not a substitute. For
+example, with `app_secrets` supplied by your deployment:
+
+    from django_cryptic_fields import AESGCMBackend, BackendRegistry
+
+    registry = BackendRegistry({"invoices": AESGCMBackend(app_secrets.invoice_key_bytes)},
+                               default="invoices")
+
+Each encryption draws a fresh random 12-byte nonce from the OS. The stored
+bytes are `nonce || ciphertext || 16-byte tag`; the fixed associated data is
+`b"django-cryptic-fields:raw:v1:aes-256-gcm"`. Callers supply neither the
+nonce nor associated data. The format does not bind a value to a row or field.
+
+Random nonces do not guarantee uniqueness. Enforce an encryption budget
+across **all** processes, hosts and restarts using the same key; count each
+batch item separately. The backend does not track usage. Use a fresh,
+independent write key before reaching your budget, which must not exceed
+2³² encryptions per key ([NIST SP 800-38D, §8.3](https://doi.org/10.6028/NIST.SP.800-38D)).
+Keep the old key and its trusted read mapping for data and backups that still need it.
 
 ## Async bytes API (ASGI)
 

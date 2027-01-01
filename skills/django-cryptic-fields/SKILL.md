@@ -31,6 +31,9 @@ description: Guide safe adoption of django-cryptic-fields in a consuming Django 
   in the project's managed secret store. For Vault, use the package's shared
   client/provider, preserve certificate verification, and do not construct a
   client for every field or request.
+- Before choosing local AES-256-GCM, identify who enforces the deployment-wide
+  key usage budget and how readers select the original key after rotation.
+  See [the AES-256-GCM format and limits](../../README.md#local-aes-256-gcm).
 - Separate how existing values are read from how new values are written. Check
   the default and any field override. Do not add a write fallback to mask an
   outage, generate substitute production keys, silently relax guarantees, or
