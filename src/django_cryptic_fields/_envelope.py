@@ -28,6 +28,8 @@ from .errors import (
     InvalidCiphertextError,
 )
 from .fernet import FernetBackend
+from .hpke import MLKEM1024HPKEBackend
+from .rsa import RSAOAEP256AESGCMBackend
 
 _MIB = 1024 * 1024
 
@@ -121,6 +123,30 @@ def _bind(
                 backend._preflight_envelope_ciphertext,
                 backend._envelope_ciphertext_bound,
             )
+    if (
+        route.suite is EnvelopeSuite.RSA_OAEP_256_AES_256_GCM
+        and type(backend) is RSAOAEP256AESGCMBackend
+    ):
+        return _Binding(
+            route,
+            alias,
+            header,
+            prefix_size,
+            backend._preflight_envelope_ciphertext,
+            backend._envelope_ciphertext_bound,
+        )
+    if (
+        route.suite is EnvelopeSuite.MLKEM1024_HPKE_AES_256_GCM
+        and type(backend) is MLKEM1024HPKEBackend
+    ):
+        return _Binding(
+            route,
+            alias,
+            header,
+            prefix_size,
+            backend._preflight_envelope_ciphertext,
+            backend._envelope_ciphertext_bound,
+        )
     raise ConfigurationError("Invalid DCF envelope backend binding.")
 
 

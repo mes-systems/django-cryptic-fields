@@ -1,0 +1,2 @@
+include tests/fixtures/go-hpke-mlkem1024-sha512-aes256.b64
+include tests/interop_rsa_jwe.py

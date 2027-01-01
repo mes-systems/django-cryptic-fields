@@ -13,6 +13,8 @@ class EnvelopeSuite(Enum):
     # Value 3 remains reserved for IETF ChaCha20-Poly1305 (96-bit nonce).
     VAULT_TRANSIT = 4
     XCHACHA20_POLY1305 = 5
+    RSA_OAEP_256_AES_256_GCM = 6
+    MLKEM1024_HPKE_AES_256_GCM = 7
 
 
 _OUTER = b"DCF\x01"

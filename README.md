@@ -9,7 +9,7 @@
 An unpublished, early encryption-backend foundation for Django applications.
 Choose a named backend for synchronous or asynchronous byte operations:
 local Fernet or AES-256-GCM, local XChaCha20-Poly1305 (the `xchacha` extra),
-or Vault Transit (the `vault` extra).
+local classical RSA or ML-KEM-1024 HPKE, or Vault Transit (the `vault` extra).
 An explicit envelope adapter adds an authenticated storage format and logical
 key routing. Django model fields, key management and migration tools are not
 included yet.
@@ -29,6 +29,8 @@ this is not a NIST requirement to retire AES-128.
 | [`VaultTransitBackend`](#vault-transit-optional) | Preferred when keys must stay in Vault. Ask the administrator to provision and verify the [`aes256-gcm96` Transit key type](https://developer.hashicorp.com/vault/docs/secrets/transit); the backend name alone does not determine the cipher. |
 | [`XChaCha20Poly1305Backend`](#local-xchacha20-poly1305) | Alternative for distributed local writers when NIST-approved algorithms are not required. Its 256-bit key is expected to resist quantum key search, and its 192-bit nonce makes random nonce generation practical. It is not a NIST-approved algorithm. |
 | `FernetBackend` | Use when compatibility with the [Fernet format](https://github.com/fernet/spec/blob/master/Spec.md) is needed. Its 32-byte secret is split into AES-128 and HMAC keys; prefer the 256-bit encryption options for new long-lived records. |
+| [`MLKEM1024HPKEBackend`](#local-ml-kem-1024-hpke) | Public-key encryption with ML-KEM-1024, HKDF-SHA512 and AES-256-GCM. The PQ HPKE profile is still an IETF Internet-Draft; use only after validating provider support and recovery. |
+| [`RSAOAEP256AESGCMBackend`](#local-classical-rsa) | Classical public-key compatibility with a fixed compact JWE profile. RSA is not quantum-resistant; strict mode refuses it. |
 
 Grover's algorithm gives an idealized quadratic speedup for exhaustive key
 search (roughly 2¹²⁸ quantum queries for a 256-bit key, versus 2⁶⁴ for a
@@ -69,9 +71,13 @@ preserve recovery material, and migrate any incompatible values through an
 explicitly planned migration.
 
 Without explicitly accepted exceptions, the strict policy permits only the
-shipped `AESGCMBackend` and a compliant `VaultTransitBackend`; an `EnvelopeBackend` must have only permitted read and
-write routes. Fernet, XChaCha20-Poly1305, opaque custom registry backends and
-unapproved algorithms are refused for both encryption and decryption. This is
+shipped `AESGCMBackend`, the fixed `MLKEM1024HPKEBackend` profile, and a
+compliant `VaultTransitBackend`; an `EnvelopeBackend` must have only permitted
+read and write routes. The separate ML-KEM public-key encryptor is also
+permitted for direct encryption, not as a registry reader. Local RSA is
+refused even if a TLS certificate exception is configured. Fernet,
+XChaCha20-Poly1305, opaque custom registry backends and unapproved algorithms
+are refused for both encryption and decryption. This is
 DCF's conservative allowlist, not a claim that NIST prohibits every other
 symmetric construction. The local AES-GCM per-key usage budget still applies.
 
@@ -284,6 +290,108 @@ can happen after a restore, fence the old writers and resume encryption only
 with fresh randomness and a separately provisioned new key. Keep the old
 read key for existing values.
 
+### Local asymmetric encryption
+
+Use local asymmetric encryption only when writers should have the recipient's
+public key and readers have a separate private key. The public-only
+`*Encryptor` classes expose `encrypt` and `aencrypt`, not decryption. They
+are not registry or envelope backends; a full `*Backend` is constructed
+with a private key and derives its public key. Provision and protect keys
+outside DCF; never generate replacement keys during application boot or
+after recovery failures. Use dedicated key material for each profile and
+retain old read keys for stored values and backups.
+
+**Authentication boundary.** Public-key encryption does not prove which
+sender created a valid record: anyone possessing the public key can
+encrypt a replacement. A successfully authenticated envelope checks the
+expected domain and route, but is not sender authorization, a signature,
+per-row identity, replay protection or freshness. Enforce an authorized
+write path separately.
+
+### Local ML-KEM-1024 HPKE
+
+`MLKEM1024HPKEBackend` and `MLKEM1024HPKEEncryptor` use the provider's
+single-shot Base-mode HPKE suite, not a DCF implementation of a KEM or AEAD.
+The fixed profile is ML-KEM-1024, HKDF-SHA512 and AES-256-GCM
+(KEM/KDF/AEAD IDs `0x0042/0x0003/0x0002`); the native bytes are
+`enc || ciphertext || tag`, with 1568 encapsulation bytes and a 16-byte
+tag in addition to the plaintext length. The immutable context is
+`b"django-cryptic-fields:raw:v1:mlkem1024-hpke-hkdf-sha512-aes-256-gcm"`.
+There is no caller-supplied nonce, algorithm selection or alternate suite.
+
+```python
+from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey
+from django_cryptic_fields import MLKEM1024HPKEBackend, MLKEM1024HPKEEncryptor
+
+# Disposable demonstration only. Durable keys must be provisioned and backed up.
+private = MLKEM1024PrivateKey.generate()
+writer = MLKEM1024HPKEEncryptor(private.public_key())
+reader = MLKEM1024HPKEBackend(private)
+assert reader.decrypt(writer.encrypt(b"example")) == b"example"
+```
+
+Use [cryptography's ML-KEM key APIs](https://cryptography.io/en/51.0.0/hazmat/primitives/asymmetric/mlkem/)
+to load provisioned native keys; ML-KEM-1024 public keys have a 1568-byte
+raw encoding and private seed encoding is 64 bytes. A missing provider
+capability is a failure, never a reason to use another cipher.
+ML-KEM is standardized by [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final).
+The HPKE integration of ML-KEM is specified in the work-in-progress
+[IETF draft-ietf-hpke-pq-05](https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/05/),
+building on [RFC 9180](https://www.rfc-editor.org/rfc/rfc9180.html).
+DCF freezes this provider profile and includes an independent Go wire
+fixture. The draft can change before publication; an incompatible profile
+must use a fresh, explicit DCF version/suite and reader-first migration,
+not silently reinterpret ciphertext. This early package is not FIPS
+validated or a claim that the draft is a final standard. Establish recovery
+with the actual provider and version before using durable data.
+
+### Local classical RSA
+
+For classical compatibility only, use native RSA keys with modulus lengths
+of 3072–8192 bits and public exponent 65537. All four RSA classes refuse
+the strict PQC policy, including when it is enabled after construction.
+RSA is not quantum resistant. Use separate keys for the two RSA profiles.
+
+- `RSAOAEPBackend` and `RSAOAEPEncryptor`: short-message RSAES-OAEP with
+  SHA-256, MGF1-SHA256 and the constant label
+  `b"django-cryptic-fields:raw:v1:rsa-oaep-sha256"`. The body is a single
+  RSA ciphertext, and the message limit is the modulus byte width minus
+  66 (318 bytes for a 3072-bit key). It is not a DCF envelope suite for
+  arbitrary fields; oversized input is refused rather than split or
+  automatically encrypted with another algorithm.
+- `RSAOAEP256AESGCMBackend` and `RSAOAEP256AESGCMEncryptor`: one compact
+  JWE profile ([RFC 7516](https://www.rfc-editor.org/rfc/rfc7516.html),
+  [RFC 7518](https://www.rfc-editor.org/rfc/rfc7518.html)), with
+  protected JSON exactly
+  `{"alg":"RSA-OAEP-256","enc":"A256GCM","typ":"DCF-RSA-JWE-v1"}`.
+  Each value uses a fresh random 32-byte content key and 12-byte IV,
+  RSA-OAEP-SHA256/MGF1-SHA256 with the JWE empty label wraps that key,
+  and AES-256-GCM authenticates the encoded protected header. The body
+  has five canonical, unpadded base64url segments separated by dots,
+  including an empty ciphertext segment for empty plaintext. This reader
+  accepts only the fixed protected header and configured recipient size;
+  it is not a general JOSE parser. Raw plaintext is limited to 17 MiB
+  (room for an envelope's maximum 16 MiB value and authenticated framing).
+  Envelope admission limits may be lower.
+
+```python
+from cryptography.hazmat.primitives.asymmetric import rsa
+from django_cryptic_fields import (
+    RSAOAEP256AESGCMBackend,
+    RSAOAEP256AESGCMEncryptor,
+)
+
+# Disposable demonstration only; use separately provisioned persistent keys.
+private = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+writer = RSAOAEP256AESGCMEncryptor(private.public_key())
+reader = RSAOAEP256AESGCMBackend(private)
+assert reader.decrypt(writer.encrypt(b"example")) == b"example"
+```
+
+Both local asymmetric families have async writer/reader operations that
+run the cryptographic work in a worker thread. Neither uses Vault or
+requires a new runtime extra.
+
 ## Async bytes API (ASGI)
 
 In an async Django view or other asyncio application, use
@@ -405,15 +513,20 @@ They do not group ORM operations automatically, change hooks such as
 (sync and async) over a fixed `KeyringSnapshot`. Use it directly or as a
 backend in a registry. Each adapter has one active write route; all configured
 routes can read. Only the exact shipped classes can bind their corresponding
-suites: `FernetBackend`, `AESGCMBackend`, `VaultTransitBackend` and
-`XChaCha20Poly1305Backend`. Install the matching extra for Vault or XChaCha.
+suites: `FernetBackend`, `AESGCMBackend`, `VaultTransitBackend`,
+`XChaCha20Poly1305Backend`, `RSAOAEP256AESGCMBackend` and
+`MLKEM1024HPKEBackend`. Install the matching extra for Vault or XChaCha.
+The short-message RSA backend and public-only encryptors do not bind an
+envelope route.
 Custom backends remain available in the raw registry API, not inside this v1
 adapter.
 
 The cleartext header (`DCF\x01`, one-byte suite, uint32 big-endian logical
 version, one-byte key ID length, ASCII key ID) precedes opaque native
 ciphertext. The stable suite values are 1 (Fernet), 2 (AES-256-GCM),
-4 (Vault Transit) and 5 (`EnvelopeSuite.XCHACHA20_POLY1305`). Value 3
+4 (Vault Transit), 5 (`EnvelopeSuite.XCHACHA20_POLY1305`),
+6 (`EnvelopeSuite.RSA_OAEP_256_AES_256_GCM`, fixed compact JWE) and
+7 (`EnvelopeSuite.MLKEM1024_HPKE_AES_256_GCM`, fixed profile above). Value 3
 remains reserved and unsupported; it is not an alias for 5. The header is
 **unverified** until the selected backend authenticates and decrypts the
 body and the adapter checks the inner frame against the expected policy,
@@ -421,10 +534,12 @@ purpose and complete header. Select readers only through the explicit
 trusted route map, never by constructing a backend from header values.
 There is no trial decryption, format detection, or fallback to raw ciphertext.
 
-Before activating a suite-5 writer, install the `xchacha` extra and stage its
-read route on **every** consumer, including background workers. Older
-DCF v1 readers reject suite 5, so a rollback to those readers cannot read
-new writes. Keep the previous read routes for old data and backups.
+Before activating a new-suite writer, install any required extra and stage
+its read route on **every** consumer, including background workers. Older
+DCF v1 readers reject suite identifiers they do not recognize (including 5,
+6 or 7 on readers predating those additions), so rollback to such readers
+cannot read the new writes. Keep the previous read routes for old data and
+backups.
 
 A route is identified by its suite, logical key ID and positive version.
 Use non-secret ASCII names for key IDs, policy IDs and purposes; these

@@ -37,6 +37,8 @@ class HeaderContractTests(unittest.TestCase):
             (EnvelopeSuite.AES_256_GCM, 2),
             (EnvelopeSuite.VAULT_TRANSIT, 4),
             (EnvelopeSuite.XCHACHA20_POLY1305, 5),
+            (EnvelopeSuite.RSA_OAEP_256_AES_256_GCM, 6),
+            (EnvelopeSuite.MLKEM1024_HPKE_AES_256_GCM, 7),
         ]:
             with self.subTest(suite=suite):
                 route = RouteIdentity(suite, "Key-1", 0x01020304)
@@ -68,7 +70,7 @@ class HeaderContractTests(unittest.TestCase):
         for data in malformed + [HEADER[:end] for end in range(len(HEADER) + 1)]:
             with self.subTest(data=data), self.assertRaises(InvalidCiphertextError):
                 split_envelope(data, max_token_bytes=512)
-        for tag in set(range(256)) - {1, 2, 4, 5}:  # includes the reserved suite
+        for tag in set(range(256)) - {1, 2, 4, 5, 6, 7}:  # includes the reserved suite
             with self.subTest(tag=tag), self.assertRaises(InvalidCiphertextError):
                 split_envelope(HEADER[:4] + bytes((tag,)) + HEADER[5:] + b"x", max_token_bytes=512)
 
@@ -199,7 +201,7 @@ class ConfigurationContractTests(unittest.TestCase):
         for version in wrong_versions:
             with self.subTest(version=version), self.assertRaises(ConfigurationError):
                 RouteIdentity(EnvelopeSuite.FERNET, "k", version)
-        wrong_suites: list[Any] = [None, 1, 2, 3, 4, 5, "FERNET"]
+        wrong_suites: list[Any] = [None, 1, 2, 3, 4, 5, 6, 7, "FERNET"]
         for suite in wrong_suites:
             with self.subTest(suite=suite), self.assertRaises(ConfigurationError):
                 RouteIdentity(suite, "k", 1)
