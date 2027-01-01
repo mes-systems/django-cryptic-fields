@@ -11,7 +11,8 @@ permissions:
 jobs:
   vault-transit:
     name: Vault Transit TLS (installed wheel)
-    runs-on: ubuntu-24.04
+    # Strict hybrid TLS requires OpenSSL 3.5+ in CPython's ssl module.
+    runs-on: ubuntu-26.04
     timeout-minutes: 8
     defaults:
       run:
