@@ -1,0 +1,58 @@
+"""Local AES-256-GCM field values. This raw format has no key ID or field identity."""
+
+from asyncio import to_thread
+from os import urandom
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from .errors import ConfigurationError, InvalidCiphertextError
+
+_NONCE_BYTES = 12
+_TAG_BYTES = 16
+# Part of the wire contract; neither supplied by the caller nor stored in the token.
+_AAD = b"django-cryptic-fields:raw:v1:aes-256-gcm"
+
+
+class AESGCMBackend:
+    """One explicit, dedicated 32-byte key. Tokens are nonce || ciphertext || tag.
+
+    Use a freshly generated random key, not password bytes. Each encrypt draws
+    a new random 96-bit nonce; uniqueness is probabilistic. Across all writers,
+    rotate before 2**32 encryptions with this key (NIST SP 800-38D, §8.3),
+    including operations discarded after dispatch. The caller must enforce that
+    budget: this adapter neither counts uses nor manages keys. A token is not
+    bound to a particular row, field, or tenant.
+    """
+
+    __slots__ = ("_cipher",)
+
+    def __init__(self, key: bytes) -> None:
+        if type(key) is not bytes or len(key) != 32:
+            raise ConfigurationError("Invalid AES-256-GCM key configuration.")
+        self._cipher = AESGCM(key)
+
+    def encrypt(self, plaintext: bytes) -> bytes:
+        if not isinstance(plaintext, bytes):
+            raise TypeError("Plaintext must be bytes.")
+        nonce = urandom(_NONCE_BYTES)
+        return nonce + self._cipher.encrypt(nonce, plaintext, _AAD)
+
+    def decrypt(self, ciphertext: bytes) -> bytes:
+        if not isinstance(ciphertext, bytes):
+            raise TypeError("Ciphertext must be bytes.")
+        if len(ciphertext) >= _NONCE_BYTES + _TAG_BYTES:
+            try:
+                return self._cipher.decrypt(
+                    ciphertext[:_NONCE_BYTES], ciphertext[_NONCE_BYTES:], _AAD
+                )
+            except InvalidTag:
+                pass
+        raise InvalidCiphertextError("Invalid AES-256-GCM ciphertext.")
+
+    async def aencrypt(self, plaintext: bytes) -> bytes:
+        """Offload to the thread pool; cancellation cannot undo dispatched encryption."""
+        return await to_thread(self.encrypt, plaintext)
+
+    async def adecrypt(self, ciphertext: bytes) -> bytes:
+        return await to_thread(self.decrypt, ciphertext)
