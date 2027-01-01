@@ -13,6 +13,7 @@ from django_cryptic_fields import (
     FernetBackend,
     KeyringSnapshot,
     RouteIdentity,
+    XChaCha20Poly1305Backend,
 )
 from django_cryptic_fields.vault import VaultTransitBackend
 
@@ -26,6 +27,18 @@ def batch_capabilities(
 def aes_registry(raw_key: bytes) -> BackendRegistry:
     backend: AsyncCryptoBackend = AESGCMBackend(key=raw_key)
     return BackendRegistry({"aes": backend}, default="aes")
+
+
+def xchacha_backends(raw_key: bytes) -> tuple[CryptoBackend, AsyncCryptoBackend, EnvelopeBackend]:
+    backend = XChaCha20Poly1305Backend(key=raw_key)
+    route = RouteIdentity(EnvelopeSuite.XCHACHA20_POLY1305, "invoices", 1)
+    envelope = EnvelopeBackend(
+        keyring=KeyringSnapshot(active=route, routes={route: "local"}),
+        backends={"local": backend},
+        policy_id="billing",
+        purpose="invoices",
+    )
+    return backend, backend, envelope
 
 
 def envelope_backend(raw_key: bytes) -> EnvelopeBackend:

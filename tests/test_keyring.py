@@ -79,7 +79,7 @@ class KeyringTests(unittest.TestCase):
                     snapshot.stage(bad, "unused")
                 with self.assertRaises(ConfigurationError):
                     snapshot.activate(bad)
-        for suite in (3, 5):
+        for suite in (3, 5, 6):  # Reserved, known and unknown wire numbers are not enum members.
             with self.subTest(suite=suite), self.assertRaises(ConfigurationError):
                 RouteIdentity(suite, "sensitive-id", 1)  # ty: ignore[invalid-argument-type]
 

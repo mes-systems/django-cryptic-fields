@@ -8,16 +8,51 @@
 
 An unpublished, early encryption-backend foundation for Django applications.
 Choose a named backend for synchronous or asynchronous byte operations:
-local Fernet, local AES-256-GCM, or optional Vault Transit.
+local Fernet or AES-256-GCM, local XChaCha20-Poly1305 (the `xchacha` extra),
+or Vault Transit (the `vault` extra).
 An explicit envelope adapter adds an authenticated storage format and logical
 key routing. Django model fields, key management and migration tools are not
 included yet.
+
+## Choosing an encryption backend (post-quantum guidance)
+
+For new data requiring long-term confidentiality, prefer AES-256-GCM when
+following NIST guidance. NIST's [PQC FAQ](https://csrc.nist.gov/Projects/post-quantum-cryptography/faqs)
+says existing applications can continue using AES-128, AES-192 and AES-256,
+and recommends AES-256-GCM with a random IV as an option for PQC
+submissions. DCF recommends a 256-bit encryption key for additional margin;
+this is not a NIST requirement to retire AES-128.
+
+| Backend | Recommended use |
+| --- | --- |
+| [`AESGCMBackend`](#local-aes-256-gcm) | Preferred local backend for NIST-aligned algorithm selection. Use a dedicated random 32-byte key and enforce the per-key nonce usage budget below. |
+| [`VaultTransitBackend`](#vault-transit-optional) | Preferred when keys must stay in Vault. Ask the administrator to provision and verify the [`aes256-gcm96` Transit key type](https://developer.hashicorp.com/vault/docs/secrets/transit); the backend name alone does not determine the cipher. |
+| [`XChaCha20Poly1305Backend`](#local-xchacha20-poly1305) | Alternative for distributed local writers when NIST-approved algorithms are not required. Its 256-bit key is expected to resist quantum key search, and its 192-bit nonce makes random nonce generation practical. It is not a NIST-approved algorithm. |
+| `FernetBackend` | Use when compatibility with the [Fernet format](https://github.com/fernet/spec/blob/master/Spec.md) is needed. Its 32-byte secret is split into AES-128 and HMAC keys; prefer the 256-bit encryption options for new long-lived records. |
+
+Grover's algorithm gives an idealized quadratic speedup for exhaustive key
+search (roughly 2¹²⁸ quantum queries for a 256-bit key, versus 2⁶⁴ for a
+128-bit key). These are not estimates of practical attack cost or a guarantee
+of the authentication strength of a complete construction. NIST's FAQ
+explains why practical quantum search is much more constrained. See also
+[libsodium's AEAD guidance](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305)
+for the ChaCha constructions.
+
+AES is specified by [FIPS 197](https://csrc.nist.gov/pubs/fips/197/final) and
+GCM by [SP 800-38D](https://csrc.nist.gov/pubs/sp/800/38/d/final). Selecting
+these algorithms does not establish FIPS 140 validation or compliance for
+DCF or the application's cryptographic module. Protect random keys, their
+backups, key-establishment and transport mechanisms as well as ciphertext.
+RSA is not quantum-resistant, even when used to wrap a symmetric key; NIST
+standardizes [ML-KEM](https://csrc.nist.gov/pubs/fips/203/final) for
+post-quantum key establishment. DCF does not currently implement ML-KEM or
+provide a post-quantum TLS guarantee for Vault connections.
 
 ## Local development
 
 From a checkout, activate a virtual environment with pip 25.1+ and run:
 
-    python -m pip install --group quality '.[vault]'
+    python -m pip install --group quality '.[vault,xchacha]'
     ruff check src tests
     ruff format --check src tests
     ty check --error-on-warning src tests
@@ -38,7 +73,9 @@ The raw backend APIs keep their native ciphertext formats. Use the
 [envelope adapter](#dcf-v1-envelopes) only when your storage policy explicitly
 selects the DCF format.
 
-This example creates a **disposable** key for one process only:
+The following Fernet compatibility example creates a **disposable** key for
+one process only. See [backend selection](#choosing-an-encryption-backend-post-quantum-guidance)
+for recommendations for new data:
 
     from cryptography.fernet import Fernet
     from django_cryptic_fields import BackendRegistry, FernetBackend
@@ -58,7 +95,7 @@ lookup keys.
 
 Callers choose a configured backend via trusted policy, optionally with
 the keyword argument `backend`. Fernet still returns standard Fernet tokens.
-Neither local format identifies the backend or key: keep that association
+No raw local format identifies the key: keep the backend and key association
 separately in trusted configuration or metadata. There is no prefix
 sniffing, trial decryption, or backend fallback. Empty
 plaintext is encrypted as bytes, not used as a null sentinel. Invalid or
@@ -66,9 +103,9 @@ wrong-key ciphertext raises "InvalidCiphertextError" without a plaintext
 fallback. Configuration mistakes raise "ConfigurationError". Do not log
 keys or either form of application data.
 
-The local backends use cryptography, never connect to Vault, and do not
-require Django settings at import time. Before pointing one at existing
-encrypted columns, verify the format, key inventory, backups and migration plan.
+Local backends never connect to Vault and do not require Django settings at
+import time. Before pointing one at existing encrypted columns, verify the
+format, key inventory, backups and migration plan.
 
 ### Local AES-256-GCM
 
@@ -93,6 +130,38 @@ batch item separately. The backend does not track usage. Use a fresh,
 independent write key before reaching your budget, which must not exceed
 2³² encryptions per key ([NIST SP 800-38D, §8.3](https://doi.org/10.6028/NIST.SP.800-38D)).
 Keep the old key and its trusted read mapping for data and backups that still need it.
+
+### Local XChaCha20-Poly1305
+
+From a checkout, run `python -m pip install '.[xchacha]'`. This extra
+provides [PyNaCl](https://pynacl.readthedocs.io/en/latest/secret/#example-with-aead),
+the Python binding to libsodium. The base install and the Vault backend don't
+require PyNaCl. Provision a dedicated, persistent **32-byte random key** in
+your secret store. Do not reuse a password, another algorithm's key, or a key
+from an unrelated storage policy.
+
+    from django_cryptic_fields import XChaCha20Poly1305Backend
+
+    cipher = XChaCha20Poly1305Backend(app_secrets.invoice_xchacha_key_bytes)
+    token = cipher.encrypt(b"example")
+    assert cipher.decrypt(token) == b"example"
+
+The raw token is a 24-byte nonce, the ciphertext, then the full 16-byte
+authentication tag (40 bytes of overhead). The fixed associated data is
+`b"django-cryptic-fields:raw:v1:xchacha20-poly1305"`. Neither nonce nor
+associated data is a caller argument. Sync and async calls use the same
+format and key; `aencrypt` and `adecrypt` run the work off the event loop.
+
+Each encryption draws a fresh nonce from the OS. With a functioning system
+random generator, [XChaCha20-Poly1305](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction)
+does not need a persistent counter shared by writers; uniqueness is
+probabilistic. This is **not** the 12-byte-nonce IETF ChaCha20-Poly1305
+format. DCF cannot protect against key compromise or VM/process [snapshot
+rollback](https://doc.libsodium.org/generating_random_data#notes) that
+repeats randomness or resumes a writer with an already used nonce. If this
+can happen after a restore, fence the old writers and resume encryption only
+with fresh randomness and a separately provisioned new key. Keep the old
+read key for existing values.
 
 ## Async bytes API (ASGI)
 
@@ -128,7 +197,7 @@ written_async = asyncio.run(exchange(written_sync))
 assert cipher.decrypt(written_async) == b"example"
 ```
 
-Async Fernet calls run in worker threads and need no Vault extra. A custom backend
+Async local backend calls run in worker threads and need no Vault extra. A custom backend
 can keep its `CryptoBackend` implementation. If it provides both async methods
 as well, it satisfies the optional `AsyncCryptoBackend` protocol and the registry
 uses those methods directly. An async-only object is not a registry backend.
@@ -212,20 +281,27 @@ They do not group ORM operations automatically, change hooks such as
 `EnvelopeBackend` implements the same single-value and batch byte APIs
 (sync and async) over a fixed `KeyringSnapshot`. Use it directly or as a
 backend in a registry. Each adapter has one active write route; all configured
-routes can read. Only the exact shipped `FernetBackend`, `AESGCMBackend`
-and optional `VaultTransitBackend` classes can bind the corresponding suites.
+routes can read. Only the exact shipped classes can bind their corresponding
+suites: `FernetBackend`, `AESGCMBackend`, `VaultTransitBackend` and
+`XChaCha20Poly1305Backend`. Install the matching extra for Vault or XChaCha.
 Custom backends remain available in the raw registry API, not inside this v1
 adapter.
 
 The cleartext header (`DCF\x01`, one-byte suite, uint32 big-endian logical
 version, one-byte key ID length, ASCII key ID) precedes opaque native
-ciphertext. The suite values are 1 (Fernet), 2 (AES-256-GCM) and 4 (Vault
-Transit); 3 is reserved. ChaCha20-Poly1305 is not supported. The header is
+ciphertext. The stable suite values are 1 (Fernet), 2 (AES-256-GCM),
+4 (Vault Transit) and 5 (`EnvelopeSuite.XCHACHA20_POLY1305`). Value 3
+remains reserved and unsupported; it is not an alias for 5. The header is
 **unverified** until the selected backend authenticates and decrypts the
 body and the adapter checks the inner frame against the expected policy,
 purpose and complete header. Select readers only through the explicit
 trusted route map, never by constructing a backend from header values.
 There is no trial decryption, format detection, or fallback to raw ciphertext.
+
+Before activating a suite-5 writer, install the `xchacha` extra and stage its
+read route on **every** consumer, including background workers. Older
+DCF v1 readers reject suite 5, so a rollback to those readers cannot read
+new writes. Keep the previous read routes for old data and backups.
 
 A route is identified by its suite, logical key ID and positive version.
 Use non-secret ASCII names for key IDs, policy IDs and purposes; these
@@ -286,7 +362,7 @@ new snapshots and do not mutate a running adapter. The example is not an
 automatic fleet rollout, key retirement or data migration. Retain the old
 read routes and keys for stored values and backups; apply the AES-GCM
 [per-key usage budget](#local-aes-256-gcm) to all writes under that key.
-Existing raw Fernet, Vault and application-specific legacy ciphertexts
+Existing raw backend tokens and application-specific legacy ciphertexts
 remain outside the envelope format; migration and legacy reading are the
 consumer's responsibility.
 

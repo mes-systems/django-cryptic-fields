@@ -33,6 +33,7 @@ class HeaderContractTests(unittest.TestCase):
             (EnvelopeSuite.FERNET, 1),
             (EnvelopeSuite.AES_256_GCM, 2),
             (EnvelopeSuite.VAULT_TRANSIT, 4),
+            (EnvelopeSuite.XCHACHA20_POLY1305, 5),
         ]:
             with self.subTest(suite=suite):
                 route = RouteIdentity(suite, "Key-1", 0x01020304)
@@ -64,7 +65,7 @@ class HeaderContractTests(unittest.TestCase):
         for data in malformed + [HEADER[:end] for end in range(len(HEADER) + 1)]:
             with self.subTest(data=data), self.assertRaises(InvalidCiphertextError):
                 split_envelope(data, max_token_bytes=512)
-        for tag in set(range(256)) - {1, 2, 4}:  # includes the reserved suite
+        for tag in set(range(256)) - {1, 2, 4, 5}:  # includes the reserved suite
             with self.subTest(tag=tag), self.assertRaises(InvalidCiphertextError):
                 split_envelope(HEADER[:4] + bytes((tag,)) + HEADER[5:] + b"x", max_token_bytes=512)
 
@@ -118,6 +119,7 @@ class InnerContractTests(unittest.TestCase):
             (replace(ROUTE, key_id="Key-2"), "Invoices", "field.v2"),
             (replace(ROUTE, version=ROUTE.version + 1), "Invoices", "field.v2"),
             (replace(ROUTE, suite=EnvelopeSuite.FERNET), "Invoices", "field.v2"),
+            (replace(ROUTE, suite=EnvelopeSuite.XCHACHA20_POLY1305), "Invoices", "field.v2"),
         ]:
             with (
                 self.subTest(route=route, policy=policy, purpose=purpose),
@@ -182,7 +184,7 @@ class ConfigurationContractTests(unittest.TestCase):
         for version in wrong_versions:
             with self.subTest(version=version), self.assertRaises(ConfigurationError):
                 RouteIdentity(EnvelopeSuite.FERNET, "k", version)
-        wrong_suites: list[Any] = [None, 1, 2, 3, 4, "FERNET"]
+        wrong_suites: list[Any] = [None, 1, 2, 3, 4, 5, "FERNET"]
         for suite in wrong_suites:
             with self.subTest(suite=suite), self.assertRaises(ConfigurationError):
                 RouteIdentity(suite, "k", 1)

@@ -113,6 +113,18 @@ def _bind(
                 backend._preflight_envelope_ciphertext,
                 check_batch=backend._preflight_envelope_batch,
             )
+    if route.suite is EnvelopeSuite.XCHACHA20_POLY1305:
+        from .xchacha import XChaCha20Poly1305Backend
+
+        if type(backend) is XChaCha20Poly1305Backend:
+            return _Binding(
+                route,
+                alias,
+                header,
+                prefix_size,
+                backend._preflight_envelope_ciphertext,
+                backend._envelope_ciphertext_bound,
+            )
     raise ConfigurationError("Invalid DCF envelope backend binding.")
 
 
