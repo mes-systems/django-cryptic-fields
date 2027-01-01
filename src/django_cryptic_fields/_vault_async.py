@@ -78,6 +78,7 @@ class LoopClient:
         self.generation = pool.generation
         self.active = 0
         self.eviction_requested = False
+        self.disposal_failed = False
         self.drained = asyncio.Event()
         self.drained.set()
         self.opening = self.loop.create_task(asyncio.to_thread(_open, profile, displaced))
@@ -118,23 +119,30 @@ class LoopClient:
         return self.closing
 
     async def _close(self) -> None:
-        try:
-            await self.drained.wait()
-            if self.auth is not None:
-                await asyncio.gather(self.auth, return_exceptions=True)
-            await asyncio.gather(self.opening, return_exceptions=True)
-            if not self.opening.cancelled() and self.opening.exception() is None:
+        await self.drained.wait()
+        if self.auth is not None:
+            await asyncio.gather(self.auth, return_exceptions=True)
+        await asyncio.gather(self.opening, return_exceptions=True)
+        if not self.opening.cancelled() and self.opening.exception() is None:
+            try:
                 await self.opening.result().aclose()
-        finally:
-            # Finalization can occur after owner-loop teardown, on a later loop,
-            # even if this slot has already been abandoned and replaced.
-            if not self.loop.is_closed():
+            except Exception:  # noqa: BLE001 - never retain a transport failure or its traceback
+                # A partially closed HTTP client cannot safely be reused or assumed
+                # closed. Keep its slot charged. Retain only a boolean, never a
+                # transport exception/traceback with request or credential data.
                 async with _locked(self.state):
-                    if self._owns_slot():
-                        del self.pool.async_clients[self.loop]
-                        self.pool.total -= 1
-                        if self.pool.total == 0:
-                            del self.state.pools[self.profile]
+                    self.disposal_failed = True
+                    self.eviction_requested = False
+                return
+
+        # A failed open never produced a transport; otherwise disposal succeeded.
+        if not self.loop.is_closed():
+            async with _locked(self.state):
+                if self._owns_slot():
+                    del self.pool.async_clients[self.loop]
+                    self.pool.total -= 1
+                    if self.pool.total == 0:
+                        del self.state.pools[self.profile]
 
     def _owns_slot(self) -> bool:
         # Caller holds the registry lock. A reused profile name is not ownership.
@@ -144,6 +152,8 @@ class LoopClient:
         )
 
     def _checked(self) -> None:
+        if self.disposal_failed:
+            raise BackendUnavailableError("Could not close the Vault HTTP transport.")
         if (
             self.eviction_requested
             or self.closing is not None
@@ -318,3 +328,5 @@ async def close(profile: vault.VaultProfile | None) -> None:
                 for task, timeout in tasks
             )
         )
+        if any(client.disposal_failed for client in clients):
+            raise BackendUnavailableError("Could not close the Vault HTTP transport.")

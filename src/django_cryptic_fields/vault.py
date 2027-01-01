@@ -190,7 +190,12 @@ def _ask_idle_owner_to_retire(pool: _Pool) -> None:
     if any(item.eviction_requested for item in pool.async_clients.values()):
         return
     for item in pool.async_clients.values():
-        if not item.active and item.loop.is_running() and item.schedule_close(only_if_idle=True):
+        if (
+            not item.disposal_failed
+            and not item.active
+            and item.loop.is_running()
+            and item.schedule_close(only_if_idle=True)
+        ):
             item.eviction_requested = True
             return
 

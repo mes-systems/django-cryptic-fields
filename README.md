@@ -228,7 +228,10 @@ be running on that loop. In production, handle this inside your async shutdown
 hook, before reporting the lifecycle result or stopping the loop. Await cleanup
 again on that loop within your deployment's shutdown deadline. If the deadline
 expires or cleanup fails, surface that failure; do not resend a Transit
-operation or treat a timed-out cleanup as proof the transport closed.
+operation or treat a timed-out cleanup as proof the transport closed. If the transport's
+close itself fails, subsequent owner-loop cleanup reports `BackendUnavailableError`
+and its slot stays quarantined for that loop's lifetime. Do not retry Transit
+on it or count that shutdown as successful; drain the worker and restart it.
 Cancellation after a request has been sent cannot undo work on Vault. A shared
 AppRole login may finish for another caller after one waiter is cancelled.
 

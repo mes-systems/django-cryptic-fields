@@ -421,7 +421,7 @@ class AsyncVaultTests(unittest.IsolatedAsyncioTestCase):
                 owner.generation = pool.generation
                 owner.active = 2
                 owner.closing = None
-                owner.eviction_requested = False
+                owner.eviction_requested = owner.disposal_failed = False
                 owner.drained = asyncio.Event()
                 pool.async_clients[old] = owner
                 pool.total = 3  # abandoned reservation of two, plus a still-owned sync slot
@@ -486,13 +486,77 @@ class AsyncVaultTests(unittest.IsolatedAsyncioTestCase):
         with state.lock:
             self.assertEqual(vault._claim_auth(pool, pool.generation, vault.monotonic()), "current")
 
+    async def _check_failed_transport_close(self, *, sync_reset: bool):
+        from django_cryptic_fields import _vault_async, vault
+
+        profile = replace(PROFILE, token="fixture", approle=None, timeout=LIMIT)
+        backend = VaultTransitBackend(profile, key="key")
+        state = vault._Clients()
+        with patch.object(vault, "_clients", state), patch.object(vault, "_MAX_CLIENTS", 1):
+            self.assertEqual(await backend.aencrypt(b"abc"), CIPHER)
+            wire = self.clients[-1]
+            started, release, finished = (asyncio.Event() for _ in range(3))
+
+            async def fail_disposal():
+                started.set()
+                await release.wait()
+                # Signal after this coroutine returns to the loop, not before
+                # HTTPX/DCF process its failure in the current scheduling turn.
+                asyncio.get_running_loop().call_soon(finished.set)
+                raise OSError("private-close-details")
+
+            with patch.object(wire, "aclose", side_effect=fail_disposal) as dispose:
+                if sync_reset:
+                    await asyncio.to_thread(close_vault_clients, profile)
+                    await asyncio.wait_for(started.wait(), LIMIT)
+                else:
+                    bounded = _vault_async._bounded
+
+                    async def short_observer(task, timeout, message):
+                        self.assertEqual(timeout, profile.timeout)
+                        return await bounded(task, 0.05, message)
+
+                    with (
+                        patch.object(_vault_async, "_bounded", short_observer),
+                        self.assertRaisesRegex(RetryableTransportError, "still pending"),
+                    ):
+                        await aclose_vault_clients(profile)
+                    self.assertTrue(started.is_set())
+
+                release.set()
+                await asyncio.wait_for(finished.wait(), LIMIT)
+                for _ in range(2):
+                    with self.assertRaises(BackendUnavailableError) as failed:
+                        await aclose_vault_clients(profile)
+                    self.assertIs(type(failed.exception), BackendUnavailableError)
+                    self.assertIsNone(failed.exception.__context__)
+                    self.assertNotIn("private-close-details", str(failed.exception))
+                with self.assertRaises(BackendUnavailableError):
+                    await backend.aencrypt(b"not-dispatched")
+                with patch.object(vault, "_new_client") as sync_open:
+                    with self.assertRaisesRegex(RetryableTransportError, "busy"):
+                        await asyncio.to_thread(backend.encrypt, b"not-dispatched")
+                    sync_open.assert_not_called()
+                self.assertEqual(len(self.clients), 1)
+                self.assertEqual(len(self.requests), 1)
+                dispose.assert_awaited_once()
+            # This particular transport is a test double; release the real
+            # test client separately, without claiming public cleanup succeeded.
+            await wire.aclose()
+
+    async def test_failed_background_disposal_after_timeout_is_still_observable(self):
+        await self._check_failed_transport_close(sync_reset=False)
+
+    async def test_failed_disposal_after_sync_reset_is_still_observable(self):
+        await self._check_failed_transport_close(sync_reset=True)
+
     async def test_executor_saturation_bounds_open_and_close_without_releasing_reserved_slot(self):
         from django_cryptic_fields import _vault_async, vault
 
         loop = asyncio.get_running_loop()
         loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
         occupied, released, retired = asyncio.Event(), Event(), asyncio.Event()
-        profile = replace(PROFILE, token="fixture", approle=None, timeout=0.05)
+        profile = replace(PROFILE, token="fixture", approle=None, timeout=LIMIT)
         backend = VaultTransitBackend(profile, key="key")
 
         def occupy():
@@ -505,11 +569,20 @@ class AsyncVaultTests(unittest.IsolatedAsyncioTestCase):
             await original(owner)
             retired.set()
 
+        bounded = _vault_async._bounded
+
+        async def bounded_at_barrier(task, timeout, message):
+            self.assertEqual(timeout, profile.timeout)
+            # Only known-blocked operations use a short observation window.
+            # Normal open/recovery retains the same profile and its real budget.
+            return await bounded(task, timeout if released.is_set() else 0.05, message)
+
         parked = loop.run_in_executor(None, occupy)
         try:
             await asyncio.wait_for(occupied.wait(), LIMIT)
             with (
                 patch.object(_vault_async.LoopClient, "_close", watch_retirement),
+                patch.object(_vault_async, "_bounded", bounded_at_barrier),
                 patch.object(vault, "_MAX_CLIENTS", 1),
             ):
                 with self.assertRaisesRegex(
