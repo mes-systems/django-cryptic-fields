@@ -15,6 +15,7 @@ from unittest.mock import patch
 from cryptography.fernet import Fernet
 
 from django_cryptic_fields import (
+    AESGCMBackend,
     BatchFailureReason,
     BatchOperationError,
     FernetBackend,
@@ -230,6 +231,89 @@ class EnvelopeVaultContractTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(failed.exception.indices, (2,))
                     self.assertIs(failed.exception.reason, reason)
                     self.assertEqual(self.wire, [])
+
+    async def test_locally_impossible_body_lengths_prevent_all_transport_calls(self):
+        from django_cryptic_fields.vault import VaultTransitBackend
+
+        (remote,) = await self.adapter(VA).aencrypt_many([b"remote"])
+        for route, backend in (
+            (LOCAL, self.local),
+            (RouteIdentity(EnvelopeSuite.AES_256_GCM, LOCAL.key_id, 1), AESGCMBackend(b"a" * 32)),
+        ):
+            ring = KeyringSnapshot(active=route, routes={route: "local", VA: "a"})
+            backends = {"local": backend, "a": VaultTransitBackend(self.profile, key="a")}
+            broad = EnvelopeBackend(
+                keyring=ring, backends=backends, policy_id=POLICY, purpose=PURPOSE
+            )
+            reader = EnvelopeBackend(
+                keyring=ring,
+                backends=backends,
+                policy_id=POLICY,
+                purpose=PURPOSE,
+                limits=EnvelopeLimits(max_plaintext_bytes=8),
+            )
+            empty = broad.encrypt(b"")
+            exact = broad.encrypt(b"x" * 8)
+            oversized = broad.encrypt(b"x" * 64)
+            # Native ciphertext of an empty raw value is valid, but cannot
+            # contain even the authenticated envelope prefix.
+            undersized = encode_header(route) + backend.encrypt(b"")
+            self.assertLess(len(undersized), len(empty))
+            self.assertGreater(len(oversized), len(exact))
+            for mode in ("sync", "async"):
+                with self.subTest(suite=route.suite, mode=mode, case="exact bounds"):
+                    self.wire.clear()
+                    self.assertEqual(
+                        await self.read_many(reader, mode, [remote, empty, exact]),
+                        [b"remote", b"", b"x" * 8],
+                    )
+                    self.assertEqual(self.wire, [(mode, "a", 1)])
+                for record in (undersized, oversized):
+                    with self.subTest(suite=route.suite, mode=mode, size=len(record), batch=True):
+                        self.wire.clear()
+                        with self.assertRaises(BatchOperationError) as failed:
+                            await self.read_many(reader, mode, [remote, exact, record])
+                        self.assertEqual(failed.exception.indices, (2,))
+                        self.assertIs(
+                            failed.exception.reason, BatchFailureReason.INVALID_CIPHERTEXT
+                        )
+                        self.assertEqual(self.wire, [])
+                    with (
+                        self.subTest(suite=route.suite, mode=mode, size=len(record), batch=False),
+                        patch.object(
+                            type(backend),
+                            "decrypt",
+                            autospec=True,
+                            side_effect=type(backend).decrypt,
+                        ) as native,
+                    ):
+                        with self.assertRaises(InvalidCiphertextError):
+                            if mode == "sync":
+                                reader.decrypt(record)
+                            else:
+                                await reader.adecrypt(record)
+                        native.assert_not_called()
+
+    async def test_fernet_ambiguous_size_still_requires_authenticated_context_and_limit(self):
+        broad = self.adapter()
+        reader = self.adapter(limits=EnvelopeLimits(max_plaintext_bytes=8))
+        (remote,) = await self.adapter(VA).aencrypt_many([b"remote"])
+        exact = broad.encrypt(b"x" * 8)
+        # With these policy/route labels, one extra byte fits the same padding
+        # plateau; neither this nor a wrong purpose is a locally decidable failure.
+        over = broad.encrypt(b"x" * 9)
+        wrong = self.adapter(purpose="receipt").encrypt(b"x" * 8)
+        self.assertEqual(len(over), len(exact))
+        self.assertEqual(len(wrong), len(exact))
+        for mode in ("sync", "async"):
+            for record in (over, wrong):
+                with self.subTest(mode=mode, case="ambiguous body length"):
+                    self.wire.clear()
+                    with self.assertRaises(BatchOperationError) as failed:
+                        await self.read_many(reader, mode, [remote, record])
+                    self.assertEqual(failed.exception.indices, (1,))
+                    self.assertIs(failed.exception.reason, BatchFailureReason.INVALID_CIPHERTEXT)
+                    self.assertEqual(self.wire, [(mode, "a", 1)])
 
     async def test_predispatch_failure_keeps_unknown_indices_and_skips_later_group(self):
         from django_cryptic_fields.vault import VaultAppRole, VaultProfile

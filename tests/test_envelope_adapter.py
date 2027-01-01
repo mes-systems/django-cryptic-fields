@@ -2,12 +2,13 @@ import asyncio
 import threading
 import unittest
 from collections.abc import Iterator, Sequence
-from typing import overload
+from typing import cast, overload
 from unittest.mock import patch
 
 from cryptography.fernet import Fernet
 
-from django_cryptic_fields._envelope import EnvelopeBackend, EnvelopeLimits
+from django_cryptic_fields import BackendRegistry
+from django_cryptic_fields._envelope import EnvelopeBackend, EnvelopeLimits, _base_bytes
 from django_cryptic_fields._envelope_codec import EnvelopeSuite, RouteIdentity
 from django_cryptic_fields._keyring import KeyringSnapshot
 from django_cryptic_fields.aead import AESGCMBackend
@@ -83,6 +84,27 @@ class _BlockingSequence(Sequence[bytes]):
             yield b""
         finally:
             self.finished.set()
+
+
+class _BytesValue(bytes):
+    pass
+
+
+class _OverriddenBytes(bytes):
+    def __len__(self):
+        raise AssertionError("Use the native bytes length.")
+
+    def __getitem__(self, _index):
+        raise AssertionError("Use the native bytes buffer.")
+
+    def __bytes__(self):
+        raise AssertionError("Use the native bytes buffer.")
+
+
+class _Impostor:
+    @property
+    def __class__(self):
+        raise AssertionError("Never invoke an application object's __class__ property.")
 
 
 class EnvelopeAdapterTests(unittest.TestCase):
@@ -175,6 +197,133 @@ class EnvelopeAdapterTests(unittest.TestCase):
 
 
 class AsyncEnvelopeAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bytes_subclasses_keep_the_native_buffer_in_the_public_api(self) -> None:
+        direct = _local()
+        registry = BackendRegistry({"envelope": direct}, default="envelope")
+        for api in (direct, registry):
+            for cls in (_BytesValue, _OverriddenBytes):
+                value = cls(b"\x00\xff")
+                with self.subTest(api=type(api), subclass=cls, mode="sync"):
+                    self.assertEqual(api.decrypt(cls(api.encrypt(value))), b"\x00\xff")
+                with self.subTest(api=type(api), subclass=cls, mode="async"):
+                    self.assertEqual(
+                        await api.adecrypt(cls(await api.aencrypt(value))), b"\x00\xff"
+                    )
+                with self.subTest(api=type(api), subclass=cls, mode="sync batch"):
+                    tokens = api.encrypt_many([value, b""])
+                    self.assertEqual(
+                        api.decrypt_many([cls(token) for token in tokens]), [b"\x00\xff", b""]
+                    )
+                with self.subTest(api=type(api), subclass=cls, mode="async batch"):
+                    tokens = await api.aencrypt_many([value, b""])
+                    self.assertEqual(
+                        await api.adecrypt_many([cls(token) for token in tokens]),
+                        [b"\x00\xff", b""],
+                    )
+
+    async def test_subclass_size_and_batch_limits_precede_buffer_normalization(self) -> None:
+        broad = _local()
+        exact = _OverriddenBytes(broad.encrypt(b"abc"))
+        over = _OverriddenBytes(broad.encrypt(b"abcd"))
+        token_size = bytes.__len__(exact)
+        reader = _local(
+            limits=EnvelopeLimits(
+                max_plaintext_bytes=3,
+                max_token_bytes=token_size,
+                max_batch_bytes=2 * token_size - 1,
+            )
+        )
+        small, large = _OverriddenBytes(b"abc"), _OverriddenBytes(b"abcd")
+        with (
+            patch("django_cryptic_fields._envelope._base_bytes") as normalize,
+            patch.object(AESGCMBackend, "encrypt") as encrypt,
+            patch.object(AESGCMBackend, "decrypt") as decrypt,
+        ):
+            with self.assertRaises(ValueError):
+                reader.encrypt(large)
+            with self.assertRaises(ValueError):
+                await reader.aencrypt(large)
+            with self.assertRaises(InvalidCiphertextError):
+                reader.decrypt(over)
+            with self.assertRaises(InvalidCiphertextError):
+                await reader.adecrypt(over)
+            for values, sync, async_, indices, reason in (
+                (
+                    [small, large],
+                    reader.encrypt_many,
+                    reader.aencrypt_many,
+                    (1,),
+                    BatchFailureReason.OPERATION_FAILED,
+                ),
+                (
+                    [small, small],
+                    reader.encrypt_many,
+                    reader.aencrypt_many,
+                    (),
+                    BatchFailureReason.OPERATION_FAILED,
+                ),
+                (
+                    [exact, over],
+                    reader.decrypt_many,
+                    reader.adecrypt_many,
+                    (1,),
+                    BatchFailureReason.INVALID_CIPHERTEXT,
+                ),
+                (
+                    [exact, exact],
+                    reader.decrypt_many,
+                    reader.adecrypt_many,
+                    (),
+                    BatchFailureReason.OPERATION_FAILED,
+                ),
+            ):
+                with self.assertRaises(BatchOperationError) as failed:
+                    sync(values)
+                self.assertEqual(
+                    (failed.exception.indices, failed.exception.reason), (indices, reason)
+                )
+                with self.assertRaises(BatchOperationError) as failed:
+                    await async_(values)
+                self.assertEqual(
+                    (failed.exception.indices, failed.exception.reason), (indices, reason)
+                )
+            normalize.assert_not_called()
+            encrypt.assert_not_called()
+            decrypt.assert_not_called()
+
+    async def test_async_subclass_normalization_is_off_loop_after_snapshot(self) -> None:
+        adapter = _local()
+        threads = []
+
+        def observe(value: bytes) -> bytes:
+            if type(value) is not bytes:
+                threads.append(threading.get_ident())
+            return _base_bytes(value)
+
+        with patch("django_cryptic_fields._envelope._base_bytes", side_effect=observe):
+            (token,) = await adapter.aencrypt_many([_OverriddenBytes(b"x")])
+            self.assertEqual(await adapter.adecrypt_many([_OverriddenBytes(token)]), [b"x"])
+        self.assertEqual(len(threads), 2)
+        self.assertNotIn(threading.get_ident(), threads)
+
+    async def test_nonbytes_are_rejected_without_coercion_or_class_property(self) -> None:
+        adapter = _local()
+        for bad in (bytearray(b"x"), memoryview(b"x"), "not bytes", _Impostor()):
+            value = cast(bytes, bad)
+            with self.subTest(kind=type(bad)):
+                for operation in (adapter.encrypt, adapter.decrypt):
+                    with self.assertRaises(TypeError):
+                        operation(value)
+                for operation in (adapter.aencrypt, adapter.adecrypt):
+                    with self.assertRaises(TypeError):
+                        await operation(value)
+                for operation in (adapter.encrypt_many, adapter.decrypt_many):
+                    with self.assertRaises(TypeError):
+                        operation([b"x", value])
+                for operation in (adapter.aencrypt_many, adapter.adecrypt_many):
+                    with self.assertRaises(TypeError):
+                        await operation([b"x", value])
+
     async def test_staged_rotation_and_mixed_old_new_duplicate_order(self) -> None:
         old = FernetBackend(Fernet.generate_key())
         new = AESGCMBackend(bytes(range(32)))
