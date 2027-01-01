@@ -10,6 +10,7 @@ from cryptography.fernet import Fernet
 
 from django_cryptic_fields import (
     AESGCMBackend,
+    BackendRegistry,
     BatchFailureReason,
     BatchOperationError,
     EnvelopeBackend,
@@ -71,6 +72,32 @@ class XChaChaContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(peer.decrypt(other, b"other-app"), _PREFIX + _VALUE)
         with self.assertRaises(InvalidCiphertextError):
             writer.decrypt(_HEADER + other)
+
+    async def test_real_pynacl_bytes_subclass_is_opaque_envelope_payload(self):
+        from nacl.secret import Aead
+
+        peer = Aead(_KEY)
+        opaque = peer.encrypt(_VALUE, _AAD, bytes(range(24)))
+        self.assertIsInstance(opaque, bytes)
+        self.assertIsNot(type(opaque), bytes)
+        expected = bytes(opaque)
+        writer = adapter(self.ring, self.backends)
+        registry = BackendRegistry({"envelope": writer}, default="envelope")
+        for consumer in (writer, registry):
+            for mode in ("sync", "async"):
+                with self.subTest(consumer=type(consumer).__name__, mode=mode):
+                    if mode == "sync":
+                        decoded = consumer.decrypt(consumer.encrypt(opaque))
+                        decoded_many = consumer.decrypt_many(consumer.encrypt_many([opaque, b""]))
+                    else:
+                        decoded = await consumer.adecrypt(await consumer.aencrypt(opaque))
+                        decoded_many = await consumer.adecrypt_many(
+                            await consumer.aencrypt_many([opaque, b""])
+                        )
+                    self.assertIs(type(decoded), bytes)
+                    self.assertEqual(decoded, expected)
+                    self.assertEqual(decoded_many, [expected, b""])
+                    self.assertEqual(peer.decrypt(decoded, _AAD), _VALUE)
 
     async def test_native_async_runs_real_encryption_off_loop(self):
         loop_thread = threading.get_ident()
@@ -179,6 +206,54 @@ class XChaChaContractTests(unittest.IsolatedAsyncioTestCase):
                 )
             encrypt.assert_not_called()
             decrypt.assert_not_called()
+
+    async def test_impossible_xchacha_body_lengths_reject_before_earlier_aes_group(self):
+        aes = RouteIdentity(EnvelopeSuite.AES_256_GCM, "orders", 1)
+        ring = self.ring.stage(aes, "previous")
+        backends = {**self.backends, "previous": AESGCMBackend(os.urandom(32))}
+        broad = adapter(ring, backends)
+        reader = adapter(ring, backends, limits=EnvelopeLimits(max_plaintext_bytes=len(_VALUE)))
+        old = adapter(ring.activate(aes), backends).encrypt(b"old")
+        empty = broad.encrypt(b"")
+        exact = broad.encrypt(_VALUE)
+        over = broad.encrypt(_VALUE + b"\x00")
+        # Authentic native ciphertext, but one byte too short to hold even
+        # the authenticated envelope prefix (not a truncated AEAD tag).
+        short = _HEADER + self.native.encrypt(_PREFIX[:-1])
+        self.assertEqual(self.native.decrypt(short[len(_HEADER) :]), _PREFIX[:-1])
+        self.assertEqual(len(short), len(empty) - 1)
+        self.assertEqual(len(over), len(exact) + 1)
+        for mode in ("sync", "async"):
+            with self.subTest(mode=mode, case="exact bounds"):
+                records = [old, empty, exact]
+                result = (
+                    reader.decrypt_many(records)
+                    if mode == "sync"
+                    else await reader.adecrypt_many(records)
+                )
+                self.assertEqual(result, [b"old", b"", _VALUE])
+            for record in (short, over):
+                with (
+                    self.subTest(mode=mode, token_size=len(record)),
+                    patch.object(
+                        AESGCMBackend, "decrypt", autospec=True, side_effect=AESGCMBackend.decrypt
+                    ) as decrypt_aes,
+                    patch.object(
+                        XChaCha20Poly1305Backend,
+                        "decrypt",
+                        autospec=True,
+                        side_effect=XChaCha20Poly1305Backend.decrypt,
+                    ) as decrypt_xchacha,
+                ):
+                    with self.assertRaises(BatchOperationError) as failed:
+                        if mode == "sync":
+                            reader.decrypt_many([old, exact, record])
+                        else:
+                            await reader.adecrypt_many([old, exact, record])
+                    self.assertEqual(failed.exception.indices, (2,))
+                    self.assertIs(failed.exception.reason, BatchFailureReason.INVALID_CIPHERTEXT)
+                    decrypt_aes.assert_not_called()
+                    decrypt_xchacha.assert_not_called()
 
     async def test_short_final_xchacha_body_refuses_before_other_suites_dispatch(self):
         aes = RouteIdentity(EnvelopeSuite.AES_256_GCM, "orders", 1)
