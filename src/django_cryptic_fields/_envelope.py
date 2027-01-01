@@ -30,6 +30,12 @@ from .fernet import FernetBackend
 _MIB = 1024 * 1024
 
 
+def _base_bytes(value: bytes) -> bytes:
+    # Call only after admission. Bypass subclass callbacks and do not copy
+    # an exact bytes object just to satisfy the private framing codec.
+    return value if type(value) is bytes else bytes.__getitem__(value, slice(None))
+
+
 @dataclass(frozen=True, slots=True)
 class EnvelopeLimits:
     """Bounds for application values, complete tokens and batch input/output.
@@ -204,12 +210,13 @@ class EnvelopeBackend:
         object.__setattr__(self, "_limits", limits)
 
     def _encryption_size(self, binding: _Binding, value: bytes) -> int | None:
-        if len(value) > self._limits.max_plaintext_bytes:
+        plaintext_size = bytes.__len__(value)
+        if plaintext_size > self._limits.max_plaintext_bytes:
             raise ValueError("Plaintext exceeds DCF byte limit.")
         output_size = None
         if binding.ciphertext_size is not None:
             output_size = len(binding.header) + binding.ciphertext_size(
-                binding.inner_prefix_size + len(value)
+                binding.inner_prefix_size + plaintext_size
             )
         if (
             len(binding.header) >= self._limits.max_token_bytes
@@ -221,7 +228,7 @@ class EnvelopeBackend:
 
     def _encode(self, binding: _Binding, value: bytes) -> bytes:
         return encode_inner(
-            value,
+            _base_bytes(value),
             binding.route,
             policy_id=self._policy_id,
             purpose=self._purpose,
@@ -229,15 +236,30 @@ class EnvelopeBackend:
         )
 
     def _prepare(self, value: bytes, *, encrypt: bool, batch: bool = False) -> _Item:
-        if type(value) is not bytes:
+        if not issubclass(type(value), bytes):
             raise TypeError("DCF envelope input must be bytes.")
         if encrypt:
             binding = self._bindings[self._keyring.active_alias]
             self._encryption_size(binding, value)
             return _Item(binding, self._encode(binding, value))
 
-        route, body = split_envelope(value, max_token_bytes=self._limits.max_token_bytes)
+        if bytes.__len__(value) > self._limits.max_token_bytes:
+            raise InvalidCiphertextError("Invalid DCF envelope.")
+        route, body = split_envelope(
+            _base_bytes(value), max_token_bytes=self._limits.max_token_bytes
+        )
         binding = self._bindings[self._keyring.resolve(route)]
+        if binding.ciphertext_size is not None:
+            # Local ciphertext sizes give conservative bounds before any backend
+            # work, but only authentication and inner decoding establish the
+            # exact plaintext length and context (Fernet padding is ambiguous).
+            size = binding.ciphertext_size
+            if not (
+                size(binding.inner_prefix_size)
+                <= len(body)
+                <= size(binding.inner_prefix_size + self._limits.max_plaintext_bytes)
+            ):
+                raise InvalidCiphertextError("Invalid DCF envelope.")
         if not batch or binding.check_batch is None:
             binding.check_ciphertext(body)
         return _Item(binding, body)
@@ -308,13 +330,14 @@ class EnvelopeBackend:
         for index, value in enumerate(islice(values, self._limits.max_batch_items + 1)):
             if index >= self._limits.max_batch_items:
                 raise _budget_error()
-            if type(value) is not bytes:
+            if not issubclass(type(value), bytes):
                 raise TypeError(f"DCF batch item at index {index} must be bytes.")
-            if encrypt and len(value) > self._limits.max_plaintext_bytes:
+            size = bytes.__len__(value)
+            if encrypt and size > self._limits.max_plaintext_bytes:
                 raise _budget_error((index,))
-            if not encrypt and len(value) > self._limits.max_token_bytes:
+            if not encrypt and size > self._limits.max_token_bytes:
                 raise BatchOperationError((index,), reason=BatchFailureReason.INVALID_CIPHERTEXT)
-            total += len(value)
+            total += size
             if total > self._limits.max_batch_bytes:
                 raise _budget_error()
             items.append(value)
