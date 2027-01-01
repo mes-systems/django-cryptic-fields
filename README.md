@@ -45,8 +45,129 @@ DCF or the application's cryptographic module. Protect random keys, their
 backups, key-establishment and transport mechanisms as well as ciphertext.
 RSA is not quantum-resistant, even when used to wrap a symmetric key; NIST
 standardizes [ML-KEM](https://csrc.nist.gov/pubs/fips/203/final) for
-post-quantum key establishment. DCF does not currently implement ML-KEM or
-provide a post-quantum TLS guarantee for Vault connections.
+post-quantum key establishment. DCF delegates hybrid TLS key establishment
+to the TLS provider; see the opt-in policy below. The policy does not provide
+post-quantum certificate authentication.
+
+## Enforcing NIST-aligned post-quantum guidance
+
+This opt-in DCF policy is disabled by default. In Django's settings, set:
+
+```python
+DCF_FORCE_NIST_PQC_GUIDANCE = True
+DCF_ACCEPTED_INSECURE_FALLBACKS = ()
+```
+
+Load Django settings before constructing backends and keep the policy fixed
+for the process lifetime. Only a boolean flag and (when enabled) an exact
+list, tuple, set or frozenset of `InsecureFallbacks` members are accepted.
+Enabling the flag or changing exceptions requires rebuilding affected Vault
+profiles and pools; no existing relaxed profile may survive a policy change.
+Enabling this policy changes which operations are allowed; it does not
+migrate ciphertext. Before enabling it, inventory existing values and keys,
+preserve recovery material, and migrate any incompatible values through an
+explicitly planned migration.
+
+Without explicitly accepted exceptions, the strict policy permits only the
+shipped `AESGCMBackend` and a compliant `VaultTransitBackend`; an `EnvelopeBackend` must have only permitted read and
+write routes. Fernet, XChaCha20-Poly1305, opaque custom registry backends and
+unapproved algorithms are refused for both encryption and decryption. This is
+DCF's conservative allowlist, not a claim that NIST prohibits every other
+symmetric construction. The local AES-GCM per-key usage budget still applies.
+
+**Vault transport.** HTTPS and certificate/hostname verification are mandatory
+by default, with or without the flag. Strict HTTPS additionally requires
+TLS 1.3,
+`TLS_AES_256_GCM_SHA384`, and a negotiated hybrid ML-KEM key exchange from
+`X25519MLKEM768`, `SecP256r1MLKEM768` or `SecP384r1MLKEM1024` (no
+classical-only fallback). The TLS runtime must
+support configuration and verification of the negotiated parameters before
+credentials or application data are sent. In particular, the public Python
+TLS controls needed by this policy are available on Python 3.15 with a
+sufficiently capable OpenSSL build; older/unsupported runtimes cannot use
+strict-mode Vault over HTTPS. Local AES-256-GCM remains available on
+supported Python versions. See [Python TLS controls](https://docs.python.org/3.15/library/ssl.html)
+and [OpenSSL supported groups](https://docs.openssl.org/3.5/man3/SSL_CTX_set1_groups_list/).
+A trusted server certificate chain with strong authentication keys and
+signatures is still required. Strong classical RSA (at least 3072 bits) and
+ECDSA (P-384 or P-521) are a transitional authentication policy. Certificate
+signatures must use SHA-2 (SHA-256 or larger); RSA-PSS signatures must use
+MGF1 with the same digest and a salt of that digest length. This is not
+post-quantum authentication; consult the
+[NIST transition timelines](https://csrc.nist.gov/projects/crypto-transitions/timelines).
+
+### Explicit policy exceptions
+
+Use the smallest necessary set of exceptions. The setting is ignored when the
+strict flag is disabled; it is not a switch to an unrestricted transport or a
+list of retry strategies. It widens only the individual allowlists selected.
+For example, the [Go TLS stack](https://pkg.go.dev/crypto/tls) and
+[Caddy](https://caddyserver.com/docs/caddyfile/directives/tls)
+do not expose a server configuration for individual TLS 1.3 cipher suites.
+To permit AES-128-GCM negotiation while still requiring hybrid key exchange:
+
+```python
+from django_cryptic_fields import InsecureFallbacks
+
+DCF_FORCE_NIST_PQC_GUIDANCE = True
+DCF_ACCEPTED_INSECURE_FALLBACKS = (
+    InsecureFallbacks.AES_128_GCM,
+)
+```
+
+| Member | Permits only |
+| --- | --- |
+| `AES_128_GCM` | `TLS_AES_128_GCM_SHA256` in addition to the default TLS 1.3 suite; not AES-128 Transit keys. |
+| `CHACHA20_POLY1305` | `TLS_CHACHA20_POLY1305_SHA256` in addition to the default TLS 1.3 suite; not a local or Transit backend. |
+| `ECDSA_P256_CERTIFICATES` | P-256 certificate keys and the corresponding TLS server signature scheme. |
+| `RSA_2048_CERTIFICATES` | RSA certificate keys of at least 2048 bits. |
+| `NO_TLS_VAULT` | An explicitly configured HTTP origin at literal `127.0.0.1` or `[::1]`, optionally with a port. |
+| `XCHACHA20_POLY1305` | The shipped local XChaCha20-Poly1305 backend, including envelope routes. |
+| `FERNET` | The shipped local Fernet backend, including envelope routes. |
+
+The name refers to exceptions to DCF's chosen conservative policy, not a
+claim that every listed algorithm is insecure. The AES-128 exception, for
+example, does not waive the hybrid ML-KEM, certificate or Transit key checks.
+Go may negotiate an accepted suite even when AES-256 is available. The
+certificate exceptions still require a trusted chain, hostname, validity
+and approved signature hashes/parameters. There is no exception for
+classical-only HTTPS key exchange, disabled peer verification, or arbitrary
+TLS versions. Unknown/custom backends and unapproved Transit algorithms
+remain disallowed.
+
+`NO_TLS_VAULT` is substantially riskier: the application sends credentials and
+data unencrypted, without cryptographic peer authentication. Only use it
+when both services share a trusted loopback network namespace and the
+administrator controls the listener and local traffic. Do not configure a CA
+bundle for the HTTP origin. Hostnames (including `localhost`), private/LAN
+addresses, redirects and proxy routing are not
+accepted as a plaintext alternative. It does not relax the checks for HTTPS
+origins, and does not cause an HTTPS failure to retry over HTTP. Removing a
+previously accepted exception requires a new profile before further requests.
+
+**Vault keys.** Strict mode requires Transit metadata under the same Vault
+authentication principal and transport as the actual operation, proving a
+non-derived, non-convergent `aes256-gcm96` key for the specific version.
+Provision the key before use; grant the application only the existing narrowly scoped encrypt/decrypt rights and
+additional `read` on that named key's metadata, including specific version
+metadata if required. Do not grant create, rotate, delete or key export
+capabilities. A refused, missing or ambiguous metadata reply prevents
+cryptographic dispatch; no listed exception weakens the Transit key checks.
+Encryption pins the verified latest key version in each request. Reads check
+metadata for the version indicated by the ciphertext. If Vault cannot provide trusted
+metadata for an older version, strict reads of that version fail rather than
+guess its algorithm (notably older-version reads on Vault Community Edition).
+A strict batch can make metadata GETs before rejecting an over-budget pinned
+request, but must never send an over-budget encryption or decryption POST. See
+[Transit key metadata](https://developer.hashicorp.com/vault/api-docs/secret/transit#read-key).
+As with any remote KMS, the operator must trust the configured Vault authority
+and prevent a key from being deleted/recreated or restored across the check
+and operation. Verify recoverability before applying this policy to existing
+data.
+
+These controls are a defense-in-depth application policy. They do not make DCF
+or its dependencies a FIPS 140 validated cryptographic module and do not
+provide a universal post-quantum PKI guarantee.
 
 ## Local development
 

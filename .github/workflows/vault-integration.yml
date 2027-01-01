@@ -11,7 +11,8 @@ permissions:
 jobs:
   vault-transit:
     name: Vault Transit TLS (installed wheel)
-    runs-on: ubuntu-24.04
+    # Strict hybrid TLS requires OpenSSL 3.5+ in CPython's ssl module.
+    runs-on: ubuntu-26.04
     timeout-minutes: 8
     defaults:
       run:
@@ -22,7 +23,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version: '3.14'
+          python-version: '3.15'
       - name: Fetch and verify the official Vault release
         env:
           VAULT_VERSION: '2.2.3'
@@ -58,6 +59,7 @@ jobs:
         run: |
           set -u
           test -x "$DCF_TEST_VAULT_BINARY"
+          "$RUNNER_TEMP/dcf-vault-installed/bin/python" -I -c 'import ssl,sys; print(sys.version, ssl.OPENSSL_VERSION)'
           timeout --kill-after=5s 90s "$RUNNER_TEMP/dcf-vault-installed/bin/python" \
             -I - "$GITHUB_WORKSPACE/tests" <<'PY'
           import sys
@@ -69,6 +71,8 @@ jobs:
           suites = (
               "test_vault_live.DisposableVaultTests",
               "test_vault_batch_live.DisposableVaultBatchTests",
+              "test_vault_pqc_live.DisposableVaultPQCTests",
+              "test_pqc_fallback_contract.LiveVaultFallbackContract",
           )
           loader = unittest.defaultTestLoader
           runner = unittest.TextTestRunner(verbosity=2)

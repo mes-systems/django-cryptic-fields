@@ -3,6 +3,7 @@
 from asyncio import to_thread
 from os import urandom
 
+from ._pqc_policy import InsecureFallbacks, check_direct_backend
 from .errors import BackendUnavailableError, ConfigurationError, InvalidCiphertextError
 
 _NONCE_BYTES = 24
@@ -21,6 +22,7 @@ class XChaCha20Poly1305Backend:
     __slots__ = ("_bindings", "_crypto_error", "_key")
 
     def __init__(self, key: bytes) -> None:
+        check_direct_backend(self, XChaCha20Poly1305Backend, InsecureFallbacks.XCHACHA20_POLY1305)
         if type(key) is not bytes or len(key) != 32:
             raise ConfigurationError("Invalid XChaCha20-Poly1305 key configuration.")
         try:
@@ -42,6 +44,7 @@ class XChaCha20Poly1305Backend:
         raise ConfigurationError("XChaCha20-Poly1305 requires the working 'xchacha' extra.")
 
     def encrypt(self, plaintext: bytes) -> bytes:
+        check_direct_backend(self, XChaCha20Poly1305Backend, InsecureFallbacks.XCHACHA20_POLY1305)
         if not isinstance(plaintext, bytes):
             raise TypeError("Plaintext must be bytes.")
         # Read the actual byte buffer without invoking subclass overrides.
@@ -67,6 +70,7 @@ class XChaCha20Poly1305Backend:
             raise InvalidCiphertextError("Invalid XChaCha20-Poly1305 ciphertext.")
 
     def decrypt(self, ciphertext: bytes) -> bytes:
+        check_direct_backend(self, XChaCha20Poly1305Backend, InsecureFallbacks.XCHACHA20_POLY1305)
         self._preflight_envelope_ciphertext(ciphertext)
         ciphertext = bytes.__getitem__(ciphertext, slice(None))
         try:
@@ -79,7 +83,9 @@ class XChaCha20Poly1305Backend:
 
     async def aencrypt(self, plaintext: bytes) -> bytes:
         """Cancellation cannot undo dispatched encryption or reuse its nonce."""
+        check_direct_backend(self, XChaCha20Poly1305Backend, InsecureFallbacks.XCHACHA20_POLY1305)
         return await to_thread(self.encrypt, plaintext)
 
     async def adecrypt(self, ciphertext: bytes) -> bytes:
+        check_direct_backend(self, XChaCha20Poly1305Backend, InsecureFallbacks.XCHACHA20_POLY1305)
         return await to_thread(self.decrypt, ciphertext)

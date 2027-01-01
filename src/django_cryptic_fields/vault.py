@@ -15,6 +15,7 @@ from time import monotonic
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+from ._pqc_policy import InsecureFallbacks, resolve_pqc_policy
 from .errors import (
     BackendUnavailableError,
     BatchFailureReason,
@@ -28,10 +29,12 @@ if TYPE_CHECKING:
     from asyncio import AbstractEventLoop
 
     from ._vault_async import LoopClient
+    from ._vault_batch import _Plan
     from ._vault_http import VaultHTTP
 
 _SEGMENT = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")
 _ORIGIN = re.compile(r"https://(?:[A-Za-z0-9.-]+|\[[A-Fa-f0-9:]+\])(?::[0-9]+)?")
+_LOCAL_HTTP_ORIGIN = re.compile(r"http://(?:127\.0\.0\.1|\[::1\])(?::[0-9]+)?")
 _CIPHERTEXT = re.compile(rb"vault:v[1-9][0-9]*:([A-Za-z0-9+/]+={0,2})")
 _CREDENTIAL = re.compile(r"[!-~]+")
 
@@ -80,10 +83,26 @@ class VaultProfile:
     namespace: str | None = None
     ca_bundle: str | None = None
     timeout: float = 5.0
+    # Auth leases and both HTTP pools must not cross this policy boundary.
+    _strict_pqc: bool = field(init=False, repr=False)
+    _pqc_fallbacks: frozenset[InsecureFallbacks] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.address, str) or not _ORIGIN.fullmatch(self.address):
-            raise ConfigurationError("Vault address must be an HTTPS origin without a path.")
+        strict, fallbacks = resolve_pqc_policy()
+        if strict and type(self.address) is not str:
+            raise ConfigurationError("Strict Vault requires a built-in string address.")
+        if not isinstance(self.address, str) or not (
+            _ORIGIN.fullmatch(self.address)
+            or (
+                strict
+                and InsecureFallbacks.NO_TLS_VAULT in fallbacks
+                and _LOCAL_HTTP_ORIGIN.fullmatch(self.address)
+            )
+        ):
+            raise ConfigurationError(
+                "Vault address must be an HTTPS origin without a path, except explicitly "
+                "accepted strict-mode literal loopback HTTP."
+            )
         try:
             port = urlsplit(self.address).port
         except ValueError:
@@ -100,10 +119,11 @@ class VaultProfile:
             or not all(_SEGMENT.fullmatch(p) for p in self.namespace.split("/"))
         ):
             raise ConfigurationError("Invalid Vault namespace.")
-        if self.ca_bundle is not None and (
-            not isinstance(self.ca_bundle, str) or not os.path.isabs(self.ca_bundle)
-        ):
-            raise ConfigurationError("Vault CA bundle must be an absolute path.")
+        if self.ca_bundle is not None:
+            if self._uses_plaintext:
+                raise ConfigurationError("A Vault CA bundle requires HTTPS.")
+            if not isinstance(self.ca_bundle, str) or not os.path.isabs(self.ca_bundle):
+                raise ConfigurationError("Vault CA bundle must be an absolute path.")
         if (
             isinstance(self.timeout, bool)
             or not isinstance(self.timeout, (float, int))
@@ -112,6 +132,59 @@ class VaultProfile:
             raise ConfigurationError(
                 "Vault timeout must be a positive number of at most 300 seconds."
             )
+
+        if strict:
+            if type(self) is not VaultProfile:
+                raise ConfigurationError("Strict Vault requires the built-in VaultProfile.")
+            if not self._uses_plaintext:
+                from ._pqc_tls import require_strict_tls_support
+
+                # Local capability only; no Vault I/O or credentials.
+                require_strict_tls_support(fallbacks=fallbacks)
+        object.__setattr__(self, "_strict_pqc", strict)
+        object.__setattr__(self, "_pqc_fallbacks", fallbacks)
+
+    @property
+    def _uses_plaintext(self) -> bool:
+        return self.address.startswith("http://")
+
+    def _matches_loopback_origin(self, url: str) -> bool:
+        # Validate the final URL at dispatch, not just the configured origin.
+        # Neither an alternate spelling nor another port/scheme is permitted.
+        if not self._uses_plaintext:
+            return False
+        try:
+            candidate = urlsplit(url)
+            origin = urlsplit(self.address)
+            return (
+                _LOCAL_HTTP_ORIGIN.fullmatch(f"{candidate.scheme}://{candidate.netloc}") is not None
+                and candidate.hostname == origin.hostname
+                and (candidate.port if candidate.port is not None else 80)
+                == (origin.port if origin.port is not None else 80)
+            )
+        except ValueError:
+            return False
+
+    def _require_strict(self, fallbacks: frozenset[InsecureFallbacks] | None = None) -> None:
+        if type(self) is not VaultProfile or self._strict_pqc is not True:
+            raise ConfigurationError(
+                "Construct a new VaultProfile with DCF_FORCE_NIST_PQC_GUIDANCE enabled."
+            )
+
+        if fallbacks is None:
+            _, fallbacks = resolve_pqc_policy()
+        if self._pqc_fallbacks != fallbacks:
+            raise ConfigurationError(
+                "Vault insecure fallback policy changed; construct a new VaultProfile."
+            )
+
+    def _require_current_policy(self) -> None:
+        # Never upgrade or weaken an old connection/lease in place. An existing
+        # strict profile with no exceptions keeps its strict transport if the flag
+        # is disabled. A relaxed profile cannot outlive its explicit acceptance.
+        strict, fallbacks = resolve_pqc_policy()
+        if strict or self._strict_pqc:
+            VaultProfile._require_strict(self, fallbacks)
 
 
 _MAX_CLIENTS = 8
@@ -341,8 +414,13 @@ def _authentication_token(
     lease = None
     result = None
     retryable = False
+    abandoned = False
     try:
+        VaultProfile._require_current_policy(profile)
         lease = _lease(now, *client.login(role))
+    except ConfigurationError:
+        abandoned = True  # Never record a policy refusal as a failed AppRole login.
+        raise
     except RetryableTransportError:
         retryable = True
     except BackendUnavailableError:
@@ -351,7 +429,7 @@ def _authentication_token(
         if state is _clients:
             with pool.changed:
                 result, retryable = _complete_auth(
-                    pool, generation, flight, lease, retryable, abandoned=False
+                    pool, generation, flight, lease, retryable, abandoned=abandoned
                 )
     if result is not None:
         return result
@@ -359,8 +437,25 @@ def _authentication_token(
     raise error("Vault AppRole login failed.")
 
 
+@dataclass(frozen=True, slots=True)
+class _BorrowedGeneration:
+    state: _Clients
+    pool: _Pool
+    generation: int
+
+    def check(self) -> None:
+        # Bounded observation, never hold the metadata lock over transport I/O.
+        # An already dispatched request is not revoked. Refuse later chunks.
+        with self.state.lock:
+            if self.state is not _clients or self.pool.generation != self.generation:
+                raise RetryableTransportError("Vault profile was reset.")
+
+
 @contextmanager
-def _borrow(profile: VaultProfile) -> Generator[VaultHTTP, None, None]:
+def _borrow_connection(
+    profile: VaultProfile,
+) -> Generator[tuple[VaultHTTP, _BorrowedGeneration], None, None]:
+    VaultProfile._require_current_policy(profile)
     state = _clients
     with state.lock:
         pool = _get_pool(state, profile)
@@ -383,7 +478,11 @@ def _borrow(profile: VaultProfile) -> Generator[VaultHTTP, None, None]:
             connection.set_token(
                 _authentication_token(state, profile, pool, generation, connection, profile.approle)
             )
-        yield connection
+        VaultProfile._require_current_policy(profile)
+        borrowed = _BorrowedGeneration(state, pool, generation)
+        if profile._strict_pqc:
+            borrowed.check()
+        yield connection, borrowed
     finally:
         if connection is not None and profile.approle is not None:
             connection.set_token(None)
@@ -395,6 +494,12 @@ def _borrow(profile: VaultProfile) -> Generator[VaultHTTP, None, None]:
                     reuse = True
         if not reuse:
             _dispose(state, profile, pool, connection)
+
+
+@contextmanager
+def _borrow(profile: VaultProfile) -> Generator[VaultHTTP, None, None]:
+    with _borrow_connection(profile) as (connection, _):
+        yield connection
 
 
 class VaultTransitBackend:
@@ -415,6 +520,9 @@ class VaultTransitBackend:
 
         if not isinstance(profile, VaultProfile):
             raise ConfigurationError("A VaultProfile is required.")
+        VaultProfile._require_current_policy(profile)
+        if profile._strict_pqc and type(self) is not VaultTransitBackend:
+            raise ConfigurationError("Strict Vault requires the built-in VaultTransitBackend.")
         if any(not isinstance(s, str) or not _SEGMENT.fullmatch(s) for s in (key, mount)):
             raise ConfigurationError("Invalid Vault key or mount name.")
         if type(max_batch_items) is not int or not 1 <= max_batch_items <= MAX_BATCH_ITEMS:
@@ -425,25 +533,57 @@ class VaultTransitBackend:
         self._max_batch_bytes = max_batch_bytes
         self._profile, self._mount, self._key = profile, mount, key
 
-    @staticmethod
-    def _preflight_envelope_ciphertext(ciphertext: bytes) -> None:
+    def _require_strict_profile(self) -> None:
+        """Check already-constructed registry routes without touching TLS or Vault."""
+        if type(self) is not VaultTransitBackend:
+            raise ConfigurationError("Strict Vault requires the built-in VaultTransitBackend.")
+        VaultProfile._require_strict(self._profile)
+
+    def _require_current_policy(self) -> None:
+        profile = self._profile
+        VaultProfile._require_current_policy(profile)
+        if profile._strict_pqc:
+            VaultTransitBackend._require_strict_profile(self)
+
+    def _preflight_envelope_ciphertext(self, ciphertext: bytes) -> None:
         if not isinstance(ciphertext, bytes):
             raise TypeError("Ciphertext must be bytes.")
+        VaultTransitBackend._require_current_policy(self)
+        if self._profile._strict_pqc:
+            # Refuse a malformed or out-of-range version locally, before doing
+            # any Base64 decoding or opening a connection / acquiring a token.
+            from ._vault_pqc import ciphertext_version
+
+            try:
+                ciphertext_version(ciphertext)
+            except BackendUnavailableError:
+                pass
+            else:
+                if _is_native_token(ciphertext):
+                    return
+            raise InvalidCiphertextError("Invalid Vault ciphertext format.")
         if not _is_native_token(ciphertext):
             raise InvalidCiphertextError("Invalid Vault ciphertext format.")
 
     def _preflight_envelope_batch(self, values: tuple[bytes, ...], *, encrypt: bool) -> None:
         from ._vault_batch import preflight
 
+        VaultTransitBackend._require_current_policy(self)
         preflight(values, self._max_batch_bytes, encrypt)
+        if self._profile._strict_pqc and not encrypt:
+            from ._vault_pqc import versions_for_decrypt
+
+            versions_for_decrypt(values)
 
     def encrypt(self, plaintext: bytes) -> bytes:
+        VaultTransitBackend._require_current_policy(self)
         value = _encrypt_input(plaintext)
         with _borrow(self._profile) as client:
             token = client.call(self._mount, self._key, value, True)
         return _encrypt_output(token)
 
     def decrypt(self, ciphertext: bytes) -> bytes:
+        VaultTransitBackend._require_current_policy(self)
         self._preflight_envelope_ciphertext(ciphertext)
         value = ciphertext.decode("ascii")
         with _borrow(self._profile) as client:
@@ -453,6 +593,7 @@ class VaultTransitBackend:
     async def aencrypt(self, plaintext: bytes) -> bytes:
         from ._vault_async import call
 
+        VaultTransitBackend._require_current_policy(self)
         return _encrypt_output(
             await call(self._profile, self._mount, self._key, _encrypt_input(plaintext), True)
         )
@@ -460,47 +601,66 @@ class VaultTransitBackend:
     async def adecrypt(self, ciphertext: bytes) -> bytes:
         from ._vault_async import call
 
+        VaultTransitBackend._require_current_policy(self)
         self._preflight_envelope_ciphertext(ciphertext)
         return _decrypt_output(
             await call(self._profile, self._mount, self._key, ciphertext.decode("ascii"), False)
         )
 
     def encrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
+        VaultTransitBackend._require_current_policy(self)
         return self._many(plaintexts, True)
 
     def decrypt_many(self, ciphertexts: Sequence[bytes]) -> list[bytes]:
+        VaultTransitBackend._require_current_policy(self)
         return self._many(ciphertexts, False)
 
     async def aencrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
+        VaultTransitBackend._require_current_policy(self)
         return await self._amany(plaintexts, True)
 
     async def adecrypt_many(self, ciphertexts: Sequence[bytes]) -> list[bytes]:
+        VaultTransitBackend._require_current_policy(self)
         return await self._amany(ciphertexts, False)
 
-    def _many(self, values: Sequence[bytes], encrypt: bool) -> list[bytes]:
+    def _plan_batch(self, values: Sequence[bytes], encrypt: bool) -> tuple[_Plan, frozenset[int]]:
         from ._vault_batch import plan
 
+        frozen = plan(values, self._max_batch_items, self._max_batch_bytes, encrypt)
+        if self._profile._strict_pqc and not encrypt:
+            from ._vault_pqc import versions_for_decrypt
+
+            return frozen, versions_for_decrypt(frozen.values)
+        return frozen, frozenset()
+
+    def _many(self, values: Sequence[bytes], encrypt: bool) -> list[bytes]:
+        VaultTransitBackend._require_current_policy(self)
+        frozen, versions = self._plan_batch(values, encrypt)
         result: list[bytes] = []
-        for batch in plan(values, self._max_batch_items, self._max_batch_bytes, encrypt):
-            try:
-                with _borrow(self._profile) as client:
-                    result.extend(client.batch(self._mount, self._key, batch))
-                continue
-            except RetryableTransportError:
-                reason = BatchFailureReason.RETRYABLE_TRANSPORT
-            except BackendUnavailableError:
-                reason = BatchFailureReason.BACKEND_UNAVAILABLE
-            # Transport.batch maps errors at/after dispatch to the real chunk.
-            # Pool, opening, handoff and AppRole failures have attempted no items.
-            raise BatchOperationError((), reason=reason)
+        if not frozen.values:
+            return result
+        with _batch_connection_errors():
+            if self._profile._strict_pqc:
+                # The verified metadata and every chunk use the same auth lease.
+                with _borrow_connection(self._profile) as (client, borrowed):
+                    approved = client.approved_key_version(self._mount, self._key, versions)
+                    if encrypt:
+                        frozen = _pin_plan(frozen, approved)
+                    for batch in frozen:
+                        borrowed.check()
+                        result.extend(client.batch(self._mount, self._key, batch))
+            else:
+                for batch in frozen:
+                    with _borrow(self._profile) as client:
+                        result.extend(client.batch(self._mount, self._key, batch))
         return result
 
     async def _amany(self, values: Sequence[bytes], encrypt: bool) -> list[bytes]:
         from asyncio import TimeoutError, to_thread, wait_for
 
-        from ._vault_async import batch_call
-        from ._vault_batch import plan
+        from ._vault_async import batch_call, strict_batch_call
 
+        VaultTransitBackend._require_current_policy(self)
         # Snapshot mutable builtins before yielding. Custom sequences are
         # materialized by plan() in the worker under the same planning deadline.
         if type(values) is list or type(values) is tuple:
@@ -510,10 +670,10 @@ class VaultTransitBackend:
         # Whole-input local format/size preflight can process many items. Never
         # run that work in an ASGI event loop; the worker performs no Vault I/O.
         timed_out = False
-        frozen = None
+        prepared = None
         try:
-            frozen = await wait_for(
-                to_thread(plan, values, self._max_batch_items, self._max_batch_bytes, encrypt),
+            prepared = await wait_for(
+                to_thread(self._plan_batch, values, encrypt),
                 self._profile.timeout,
             )
         except TimeoutError:
@@ -521,20 +681,41 @@ class VaultTransitBackend:
         if timed_out:
             # Nothing has been sent yet. Do not invent attempted indices.
             raise BatchOperationError((), reason=BatchFailureReason.RETRYABLE_TRANSPORT)
-        assert frozen is not None
+        assert prepared is not None
+        frozen, versions = prepared
         result: list[bytes] = []
-        for batch in frozen:
-            try:
+        if not frozen.values:
+            return result
+        with _batch_connection_errors():
+            if self._profile._strict_pqc:
+                return await strict_batch_call(
+                    self._profile, self._mount, self._key, frozen, versions
+                )
+            for batch in frozen:
                 result.extend(await batch_call(self._profile, self._mount, self._key, batch))
-                continue
-            except RetryableTransportError:
-                reason = BatchFailureReason.RETRYABLE_TRANSPORT
-            except BackendUnavailableError:
-                reason = BatchFailureReason.BACKEND_UNAVAILABLE
-            # Transport.batch maps errors at/after dispatch to the real chunk.
-            # Pool, opening, handoff and AppRole failures have attempted no items.
-            raise BatchOperationError((), reason=reason)
         return result
+
+
+@contextmanager
+def _batch_connection_errors() -> Generator[None, None, None]:
+    # Transport.batch maps errors at/after dispatch to the real chunk. Pool,
+    # auth, and metadata failures have no attributable attempted crypto items.
+    try:
+        yield
+        return
+    except RetryableTransportError:
+        reason = BatchFailureReason.RETRYABLE_TRANSPORT
+    except BackendUnavailableError:
+        reason = BatchFailureReason.BACKEND_UNAVAILABLE
+    raise BatchOperationError((), reason=reason)
+
+
+def _pin_plan(frozen: _Plan, version: int) -> _Plan:
+    from ._vault_batch import plan
+
+    # A pinned request carries extra bytes in each JSON row. Revalidate every
+    # row and recompute chunk boundaries BEFORE dispatching any Transit POST.
+    return plan(frozen.values, frozen.item_limit, frozen.byte_limit, True, key_version=version)
 
 
 async def aclose_vault_clients(profile: VaultProfile | None = None) -> None:

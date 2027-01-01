@@ -16,6 +16,7 @@ from ._envelope_codec import (
     split_envelope,
 )
 from ._keyring import KeyringSnapshot
+from ._pqc_policy import check_direct_backend, force_nist_pqc_guidance
 from .aead import AESGCMBackend
 from .core import BackendRegistry, CryptoBackend
 from .errors import (
@@ -189,6 +190,7 @@ class EnvelopeBackend:
         purpose: str,
         limits: EnvelopeLimits = EnvelopeLimits(),
     ) -> None:
+        check_direct_backend(self, EnvelopeBackend)
         if type(keyring) is not KeyringSnapshot or type(limits) is not EnvelopeLimits:
             raise ConfigurationError("Invalid DCF envelope configuration.")
         if not isinstance(backends, Mapping):
@@ -220,6 +222,12 @@ class EnvelopeBackend:
         object.__setattr__(self, "_policy_id", policy_id)
         object.__setattr__(self, "_purpose", purpose)
         object.__setattr__(self, "_limits", limits)
+
+    def _check_policy(self) -> None:
+        if force_nist_pqc_guidance():
+            if type(self) is not EnvelopeBackend:
+                raise ConfigurationError("Envelope subclass is not permitted by the DCF policy.")
+            self._registry._check_strict_routes()
 
     def _encryption_size(self, binding: _Binding, value: bytes) -> int | None:
         plaintext_size = bytes.__len__(value)
@@ -305,6 +313,7 @@ class EnvelopeBackend:
         return value[offset:]
 
     def encrypt(self, plaintext: bytes) -> bytes:
+        self._check_policy()
         item = self._prepare(plaintext, encrypt=True)
         return self._finish(
             item.binding,
@@ -313,6 +322,7 @@ class EnvelopeBackend:
         )
 
     def decrypt(self, ciphertext: bytes) -> bytes:
+        self._check_policy()
         item = self._prepare(ciphertext, encrypt=False)
         return self._finish(
             item.binding,
@@ -321,11 +331,13 @@ class EnvelopeBackend:
         )
 
     async def aencrypt(self, plaintext: bytes) -> bytes:
+        self._check_policy()
         item = await to_thread(self._prepare, plaintext, encrypt=True)
         result = await self._registry.aencrypt(item.value, backend=item.binding.alias)
         return await to_thread(self._finish, item.binding, result, encrypt=True)
 
     async def adecrypt(self, ciphertext: bytes) -> bytes:
+        self._check_policy()
         item = await to_thread(self._prepare, ciphertext, encrypt=False)
         result = await self._registry.adecrypt(item.value, backend=item.binding.alias)
         return await to_thread(self._finish, item.binding, result, encrypt=False)
@@ -448,6 +460,7 @@ class EnvelopeBackend:
         return remaining
 
     def _many(self, values: Sequence[bytes], *, encrypt: bool) -> list[bytes]:
+        self._check_policy()
         groups = self._plan_sequence(values, encrypt=encrypt)
         operation = self._registry.encrypt_many if encrypt else self._registry.decrypt_many
         output = [b""] * sum(len(group.positions) for group in groups)
@@ -464,6 +477,7 @@ class EnvelopeBackend:
         return output
 
     async def _amany(self, values: Sequence[bytes], *, encrypt: bool) -> list[bytes]:
+        self._check_policy()
         groups = await self._aplan(values, encrypt=encrypt)
         operation = self._registry.aencrypt_many if encrypt else self._registry.adecrypt_many
         output = [b""] * sum(len(group.positions) for group in groups)

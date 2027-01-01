@@ -11,6 +11,7 @@ from django_cryptic_fields import (
     EnvelopeLimits,
     EnvelopeSuite,
     FernetBackend,
+    InsecureFallbacks,
     KeyringSnapshot,
     RouteIdentity,
     XChaCha20Poly1305Backend,
@@ -74,3 +75,10 @@ async def use_registry_async(key: bytes, plaintext: bytes) -> None:
     assert_type(await registry.adecrypt(encrypted), bytes)
     batch = assert_type(await registry.aencrypt_many([plaintext], backend="local"), list[bytes])
     assert_type(await registry.adecrypt_many(batch), list[bytes])
+
+
+def accepted_fallbacks() -> tuple[InsecureFallbacks, ...]:
+    return (
+        InsecureFallbacks.AES_128_GCM,
+        InsecureFallbacks.NO_TLS_VAULT,
+    )

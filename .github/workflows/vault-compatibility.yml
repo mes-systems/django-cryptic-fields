@@ -45,6 +45,9 @@ jobs:
             # resolves directly against the wheel's Python-specific requirements.
             printf '%s\n' 'Django==5.2' 'cryptography==51.0.0' 'hvac==2.4.0' 'requests==2.32.5' 'httpx==0.28.1' > "$RUNNER_TEMP/floors.txt"
             set -- "$@" --constraint "$RUNNER_TEMP/floors.txt"
+          else
+            # The strict policy includes local optional-backend exceptions.
+            set -- "$wheel[vault,xchacha]"
           fi
           "$py" -m pip install --only-binary=cryptography "$@"
           "$py" -m pip check
@@ -73,4 +76,40 @@ jobs:
           result = runner.run(suite)
           if not result.testsRun or not result.wasSuccessful() or result.skipped:
               raise SystemExit(1)
+          PY
+
+      - name: Require strict hybrid TLS in the supported runtime
+        if: matrix.edge == 'latest'
+        env:
+          DCF_TEST_PQC_TLS: '1'
+        run: |
+          set -eu
+          "$RUNNER_TEMP/dcf-vault/bin/python" -I -c 'import ssl,sys; print(sys.version, ssl.OPENSSL_VERSION)'
+          "$RUNNER_TEMP/dcf-vault/bin/python" -I - "$GITHUB_WORKSPACE/tests" <<'PY'
+          import sys
+          import unittest
+
+          sys.path.insert(0, sys.argv[1])
+          suites = (
+              "test_pqc_tls.StrictTLSHandshakeTests",
+              "test_pqc_contract.StrictVaultWireContract",
+              "test_pqc_vault_profile",
+              "test_pqc_vault_transport",
+              "test_pqc_vault_metadata",
+              "test_pqc_policy",
+              "test_pqc_fallback_contract.FallbackPolicyTests",
+              "test_pqc_fallback_contract.OptionalFallbackBackendTests",
+              "test_pqc_fallback_contract.FallbackTLSContract",
+              "test_pqc_fallback_contract.PlainVaultFallbackContract",
+          )
+          runner = unittest.TextTestRunner(verbosity=2)
+          for name in suites:
+              result = runner.run(unittest.defaultTestLoader.loadTestsFromName(name))
+              if (
+                  not result.testsRun
+                  or not result.wasSuccessful()
+                  or result.skipped
+                  or result.expectedFailures
+              ):
+                  raise SystemExit("Required strict-mode checks did not all pass.")
           PY

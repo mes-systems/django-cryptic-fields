@@ -6,6 +6,7 @@ from os import urandom
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from ._pqc_policy import check_direct_backend
 from .errors import ConfigurationError, InvalidCiphertextError
 
 _NONCE_BYTES = 12
@@ -28,11 +29,13 @@ class AESGCMBackend:
     __slots__ = ("_cipher",)
 
     def __init__(self, key: bytes) -> None:
+        check_direct_backend(self, AESGCMBackend)
         if type(key) is not bytes or len(key) != 32:
             raise ConfigurationError("Invalid AES-256-GCM key configuration.")
         self._cipher = AESGCM(key)
 
     def encrypt(self, plaintext: bytes) -> bytes:
+        check_direct_backend(self, AESGCMBackend)
         if not isinstance(plaintext, bytes):
             raise TypeError("Plaintext must be bytes.")
         nonce = urandom(_NONCE_BYTES)
@@ -50,6 +53,7 @@ class AESGCMBackend:
             raise InvalidCiphertextError("Invalid AES-256-GCM ciphertext.")
 
     def decrypt(self, ciphertext: bytes) -> bytes:
+        check_direct_backend(self, AESGCMBackend)
         self._preflight_envelope_ciphertext(ciphertext)
         try:
             return self._cipher.decrypt(ciphertext[:_NONCE_BYTES], ciphertext[_NONCE_BYTES:], _AAD)
@@ -59,7 +63,9 @@ class AESGCMBackend:
 
     async def aencrypt(self, plaintext: bytes) -> bytes:
         """Offload to the thread pool; cancellation cannot undo dispatched encryption."""
+        check_direct_backend(self, AESGCMBackend)
         return await to_thread(self.encrypt, plaintext)
 
     async def adecrypt(self, ciphertext: bytes) -> bytes:
+        check_direct_backend(self, AESGCMBackend)
         return await to_thread(self.decrypt, ciphertext)

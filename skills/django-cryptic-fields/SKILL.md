@@ -38,6 +38,12 @@ description: Guide safe adoption of django-cryptic-fields in a consuming Django 
   `xchacha` extra, has a dedicated key and can safely resume writes after a
   restore. Do not substitute IETF ChaCha20-Poly1305 or supply a nonce.
   See [the XChaCha format and recovery limit](../../README.md#local-xchacha20-poly1305).
+- If `DCF_FORCE_NIST_PQC_GUIDANCE` is enabled, use only permitted backend
+  types and keep every configured read and write route compliant. Verify the
+  actual TLS capability, approved Transit key versions and recoverability
+  before enabling strict Vault. Never turn off the flag or automatically add
+  an exception on refusal; use only explicitly approved, narrowly scoped
+  `DCF_ACCEPTED_INSECURE_FALLBACKS` members. See [the strict policy](../../README.md#enforcing-nist-aligned-post-quantum-guidance).
 - If using DCF v1 envelopes, select the adapter explicitly; do not treat an
   outer header as authoritative or probe other formats on failure. Before
   activation, establish reader-first rollout across all consumers and a

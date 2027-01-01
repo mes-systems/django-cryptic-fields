@@ -6,6 +6,7 @@ from binascii import Error as Base64Error
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from ._pqc_policy import InsecureFallbacks, check_direct_backend
 from .errors import ConfigurationError, InvalidCiphertextError
 
 # Standard Fernet wire format: version, timestamp, IV, padded blocks, HMAC.
@@ -28,6 +29,7 @@ class FernetBackend:
     __slots__ = ("_fernet",)
 
     def __init__(self, key: bytes | str) -> None:
+        check_direct_backend(self, FernetBackend, InsecureFallbacks.FERNET)
         try:
             if isinstance(key, str):
                 encoded = key.encode("ascii")
@@ -43,6 +45,7 @@ class FernetBackend:
 
     def encrypt(self, plaintext: bytes) -> bytes:
         """Return the standard authenticated Fernet token for these bytes."""
+        check_direct_backend(self, FernetBackend, InsecureFallbacks.FERNET)
         if not isinstance(plaintext, bytes):
             raise TypeError("Plaintext must be bytes.")
         return self._fernet.encrypt(plaintext)
@@ -67,6 +70,7 @@ class FernetBackend:
 
     def decrypt(self, ciphertext: bytes) -> bytes:
         """Reject invalid tokens without returning plaintext, empty values, or fallbacks."""
+        check_direct_backend(self, FernetBackend, InsecureFallbacks.FERNET)
         self._preflight_envelope_ciphertext(ciphertext)
         try:
             return self._fernet.decrypt(ciphertext)
@@ -75,7 +79,9 @@ class FernetBackend:
 
     async def aencrypt(self, plaintext: bytes) -> bytes:
         """Run the thread-safe Fernet operation off the event loop."""
+        check_direct_backend(self, FernetBackend, InsecureFallbacks.FERNET)
         return await to_thread(self.encrypt, plaintext)
 
     async def adecrypt(self, ciphertext: bytes) -> bytes:
+        check_direct_backend(self, FernetBackend, InsecureFallbacks.FERNET)
         return await to_thread(self.decrypt, ciphertext)
