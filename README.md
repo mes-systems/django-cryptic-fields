@@ -115,9 +115,69 @@ Cancelling a queued fallback call before dispatch drops it. Once the thread has
 started the operation, cancelling the coroutine does not stop that thread or undo
 its work. This fallback calls the **same backend**, not a substitute after failure.
 
-These methods operate on one byte value at a time. This package slice does not
-provide Django model fields, change ORM hooks such as `from_db_value`, or
-implicitly group operations on model load or save.
+The methods above operate on one value at a time. For several values, use the
+explicit batch API below.
+
+## Explicit batches
+
+`BackendRegistry.encrypt_many` and `decrypt_many` take a sequence of `bytes`
+and return a `list[bytes]` in input order, including repeated values. Use
+`await registry.aencrypt_many(...)` and `await registry.adecrypt_many(...)` in
+async code. The optional `backend=` override and ciphertext format are the same
+as for single-value calls. An empty sequence returns `[]` without backend I/O;
+the registry still validates the backend name. A non-sequence or non-`bytes`
+item raises `TypeError` before dispatch, and an unknown backend name raises
+`ConfigurationError`.
+
+A custom backend can offer the `BatchCryptoBackend` (sync) or
+`AsyncBatchCryptoBackend` (async) method pair independently. The async registry
+offloads sync-only backends, using their batch pair if available. Otherwise,
+without a batch pair for the requested mode, the registry calls the same backend
+one item at a time.
+
+```python
+import asyncio
+
+from cryptography.fernet import Fernet
+from django_cryptic_fields import BackendRegistry, FernetBackend
+
+# Use a disposable key for this example, not for durable data.
+registry = BackendRegistry({"local": FernetBackend(Fernet.generate_key())}, default="local")
+values = [b"first", b"", b"first"]
+written_sync = registry.encrypt_many(values, backend="local")
+
+
+async def exchange() -> list[bytes]:
+    assert await registry.adecrypt_many(written_sync, backend="local") == values
+    return await registry.aencrypt_many(values, backend="local")
+
+
+# Standalone demo. In an async view or job, await exchange() directly.
+written_async = asyncio.run(exchange())
+assert registry.decrypt_many(written_async, backend="local") == values
+```
+
+Backend failures and Vault format/size preflight failures raise
+`BatchOperationError` without returning any result. Its `indices` are zero-based positions in the
+original sequence. They identify
+confirmed failed items or positions whose results could not be verified, for
+example in an ambiguous Vault chunk. An empty tuple means no position could be
+attributed, which can happen when preparation times out before dispatch. It does
+not prove nothing ran. `reason` is a `BatchFailureReason` enum, such as
+`INVALID_CIPHERTEXT`, `INVALID_RESULT`, or `RETRYABLE_TRANSPORT`, not a message
+from the backend. Omitted positions imply neither success nor dispatch. In
+diagnostics, record the reason and indices, not values, request/response bodies,
+credentials, or captured local variables.
+
+A batch is not a transaction. Earlier operations may have run before a failure
+or cancellation. The registry does not replay a failed batch or fall back to
+another backend. Decide how to reconcile and resume work at the application
+level; even a retryable transport error does not prove a request was not processed.
+Keep application batches small enough to hold their inputs and outputs in memory.
+
+Use these calls explicitly in jobs that already have a group of byte values.
+They do not group ORM operations automatically, change hooks such as
+`from_db_value`, or provide model fields or a migration command.
 
 ## Vault Transit (optional)
 
@@ -151,6 +211,23 @@ It does not fetch key material. Ciphertexts remain readable across an
 administrator's native rotation only while Vault permits those key versions.
 Plan backup, restore and version retention before storing durable values.
 
+**Vault batch limits.** The Vault backend sends one Transit request per chunk
+in either transport. Set the keyword-only `max_batch_items` (default `128`,
+range `1–1024`) and `max_batch_bytes` (default `262144` bytes, 256 KiB,
+range `1–1048576`) on `VaultTransitBackend` to fit your deployment. Both limits
+apply per request, not to the total input and not as promises about Vault or
+proxy limits. The byte limit counts the JSON body actually sent, including
+Base64 expansion for encryption, ciphertext for decryption, and framing and
+references.
+
+Before sending any chunk, the backend checks that each item fits by itself and
+that every decrypt input has the expected ciphertext format. These checks do
+not authenticate ciphertext. The first rejected item is reported by position,
+without making a Vault request: an item that does not fit yields
+`OPERATION_FAILED`, and malformed ciphertext yields `INVALID_CIPHERTEXT`.
+When the outcome of an attempted request is unknown, diagnostics may cover its
+entire chunk. Later chunks are not sent after an error.
+
 **Connections.** Supply an HTTPS origin (no path or trailing slash); TLS
 verification is mandatory. The default uses the transport’s default CA bundle.
 For private PKI, pass the absolute path to the CA bundle. Direct requests
@@ -161,9 +238,10 @@ transport bounds waiting for transport startup or handoff and applies a timeout
 around each HTTP POST. AppRole login and Transit are separate HTTP requests,
 so this is not an end-to-end deadline. DCF does not retry the operation or switch backends on
 failure. A failure after dispatch does not prove Vault did not process it.
-Malformed Vault ciphertext raises `InvalidCiphertextError`. A refusal from
-Vault is not assumed to be data corruption: failed permissions, TLS,
-unexpected responses, and malformed remote data raise `BackendUnavailableError`;
+For single-value calls, malformed Vault ciphertext raises
+`InvalidCiphertextError`. A refusal from Vault is not assumed to be data
+corruption: failed permissions, TLS, unexpected responses, and malformed
+remote data raise `BackendUnavailableError`;
 selected availability errors raise its subclass `RetryableTransportError`.
 
 Profiles with the same address, namespace, authentication settings, CA and timeout
@@ -275,8 +353,8 @@ do not log or serialize profiles or credentials.
 **Not included:** automatic token renewal, active-node redirects, mTLS, derived
 keys, rewrap tools, or ORM adoption.
 
-The Vault integration workflow runs installed-wheel Transit and AppRole
-checks on a disposable TLS loopback server. Local unittest discovery still skips this
+The Vault integration workflow runs installed-wheel single and batch Transit
+checks and AppRole checks on a disposable TLS loopback server. Local unittest discovery still skips this
 case unless `DCF_TEST_VAULT_BINARY` points to a trusted local Vault executable.
 The test uses temporary credentials and never connects to an existing Vault.
 

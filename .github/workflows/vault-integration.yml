@@ -59,4 +59,26 @@ jobs:
           set -u
           test -x "$DCF_TEST_VAULT_BINARY"
           timeout --kill-after=5s 90s "$RUNNER_TEMP/dcf-vault-installed/bin/python" \
-            -I "$GITHUB_WORKSPACE/tests/test_vault_live.py"
+            -I - "$GITHUB_WORKSPACE/tests" <<'PY'
+          import sys
+          import unittest
+
+          # Resolve test fixtures, including shared cleanup, from this path only.
+          # The installed wheel remains the only source of django_cryptic_fields.
+          sys.path.insert(0, sys.argv[1])
+          suites = (
+              "test_vault_live.DisposableVaultTests",
+              "test_vault_batch_live.DisposableVaultBatchTests",
+          )
+          loader = unittest.defaultTestLoader
+          runner = unittest.TextTestRunner(verbosity=2)
+          for name in suites:
+              result = runner.run(loader.loadTestsFromName(name))
+              if (
+                  not result.testsRun
+                  or not result.wasSuccessful()
+                  or result.skipped
+                  or result.expectedFailures
+              ):
+                  raise SystemExit("Required live Vault tests did not all pass.")
+          PY

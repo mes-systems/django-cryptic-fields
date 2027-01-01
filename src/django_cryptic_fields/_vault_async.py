@@ -12,6 +12,7 @@ from .errors import BackendUnavailableError, ConfigurationError, RetryableTransp
 
 if TYPE_CHECKING:
     from ._vault_async_http import VaultAsyncHTTP
+    from ._vault_batch import VaultBatch
     from ._vault_http import VaultHTTP
 
 
@@ -222,7 +223,7 @@ class LoopClient:
         error = RetryableTransportError if retryable else BackendUnavailableError
         raise error("Vault AppRole login failed.")
 
-    async def call(self, mount: str, key: str, value: str, encrypt: bool) -> str:
+    async def _transport(self) -> tuple[VaultAsyncHTTP, str]:
         try:
             transport = await _bounded(
                 self.opening, self.profile.timeout, "Timed out waiting for the Vault transport."
@@ -241,7 +242,15 @@ class LoopClient:
             token = self.profile.token
         async with _locked(self.state):
             self._checked()
+        return transport, token
+
+    async def call(self, mount: str, key: str, value: str, encrypt: bool) -> str:
+        transport, token = await self._transport()
         return await transport.call(mount, key, value, encrypt, token)
+
+    async def batch(self, mount: str, key: str, body: VaultBatch) -> list[bytes]:
+        transport, token = await self._transport()
+        return await transport.batch(mount, key, body, token)
 
     def release(self) -> None:
         # No cancellation point in the finally path. Contended release is completed
@@ -263,7 +272,8 @@ class LoopClient:
             self.state.lock.release()
 
 
-async def call(profile: vault.VaultProfile, mount: str, key: str, value: str, encrypt: bool) -> str:
+@asynccontextmanager
+async def _borrow(profile: vault.VaultProfile) -> AsyncGenerator[LoopClient, None]:
     state = vault._clients
     loop = asyncio.get_running_loop()
     handoff: asyncio.Task[None] | None = None
@@ -295,7 +305,7 @@ async def call(profile: vault.VaultProfile, mount: str, key: str, value: str, en
             await _bounded(
                 handoff, profile.timeout, "Timed out waiting for an idle Vault transport to retire."
             )
-        return await client.call(mount, key, value, encrypt)
+        yield client
     finally:
         if handoff is None or handoff.done():
             client.release()
@@ -307,6 +317,18 @@ async def call(profile: vault.VaultProfile, mount: str, key: str, value: str, en
                 client.release()
 
             handoff.add_done_callback(retired)
+
+
+async def call(profile: vault.VaultProfile, mount: str, key: str, value: str, encrypt: bool) -> str:
+    async with _borrow(profile) as client:
+        return await client.call(mount, key, value, encrypt)
+
+
+async def batch_call(
+    profile: vault.VaultProfile, mount: str, key: str, body: VaultBatch
+) -> list[bytes]:
+    async with _borrow(profile) as client:
+        return await client.batch(mount, key, body)
 
 
 async def close(profile: vault.VaultProfile | None) -> None:

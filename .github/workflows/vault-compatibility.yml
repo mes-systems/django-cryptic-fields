@@ -64,6 +64,7 @@ jobs:
               "test_vault_http.TransitHTTPTests",
               "test_vault.PoolTests",
               "test_vault_async",
+              "test_vault_batch",
               "test_vault_approle.AppRoleConfigurationTests",
               "test_vault_approle.AppRoleHTTPTests",
           )

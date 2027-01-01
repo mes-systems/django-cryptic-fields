@@ -1,8 +1,16 @@
 """Public bytes API for django-cryptic-fields."""
 
-from .core import AsyncCryptoBackend, BackendRegistry, CryptoBackend
+from .core import (
+    AsyncBatchCryptoBackend,
+    AsyncCryptoBackend,
+    BackendRegistry,
+    BatchCryptoBackend,
+    CryptoBackend,
+)
 from .errors import (
     BackendUnavailableError,
+    BatchFailureReason,
+    BatchOperationError,
     ConfigurationError,
     CrypticFieldsError,
     InvalidCiphertextError,
@@ -11,9 +19,13 @@ from .errors import (
 from .fernet import FernetBackend
 
 __all__ = [
+    "AsyncBatchCryptoBackend",
     "AsyncCryptoBackend",
     "BackendRegistry",
     "BackendUnavailableError",
+    "BatchCryptoBackend",
+    "BatchFailureReason",
+    "BatchOperationError",
     "ConfigurationError",
     "CrypticFieldsError",
     "CryptoBackend",

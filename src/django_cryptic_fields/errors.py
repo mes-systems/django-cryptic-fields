@@ -1,5 +1,9 @@
 """Public exceptions. Applications should not put values or keys in their logs."""
 
+from collections.abc import Callable
+from enum import Enum
+from typing import TypeAlias
+
 
 class CrypticFieldsError(Exception):
     """Base for errors reported by this package."""
@@ -19,3 +23,55 @@ class BackendUnavailableError(CrypticFieldsError):
 
 class RetryableTransportError(BackendUnavailableError):
     """An optional remote backend reports a retryable transport failure."""
+
+
+class BatchFailureReason(str, Enum):
+    """Bounded diagnostic categories; no backend-provided text."""
+
+    OPERATION_FAILED = "operation_failed"
+    INVALID_CIPHERTEXT = "invalid_ciphertext"
+    RETRYABLE_TRANSPORT = "retryable_transport"
+    BACKEND_UNAVAILABLE = "backend_unavailable"
+    INVALID_RESULT = "invalid_result"
+
+
+_BatchErrorFields: TypeAlias = tuple[tuple[int, ...], BatchFailureReason]
+
+
+class BatchOperationError(CrypticFieldsError):
+    """A batch returned no result; indices are zero-based in the input sequence.
+
+    Report confirmed failed positions when known, or unconfirmed positions from
+    an attempted operation otherwise. An empty tuple means no position could
+    be attributed, not that no work occurred. Omitted positions imply neither
+    success nor dispatch: a backend may have stopped before processing them.
+    """
+
+    def __init__(
+        self,
+        indices: tuple[int, ...],
+        *,
+        reason: BatchFailureReason = BatchFailureReason.OPERATION_FAILED,
+    ) -> None:
+        if type(indices) is not tuple:
+            raise TypeError("Batch failure indices must be a tuple.")
+        if any(type(index) is not int or index < 0 for index in indices):
+            raise ValueError("Batch failure indices must be nonnegative integers.")
+        if not isinstance(reason, BatchFailureReason):
+            raise TypeError("Unknown batch failure category.")
+        self.indices = tuple(sorted(set(indices)))
+        self.reason = reason
+        super().__init__(f"Batch operation failed ({reason.value}); input indices: {self.indices}.")
+
+    def __reduce__(
+        self,
+    ) -> tuple[Callable[..., "BatchOperationError"], _BatchErrorFields]:
+        # Never serialize the formatted message, chained backend exception or an
+        # attribute added by a caller. Build the public error from its typed fields.
+        return _restore_batch_error, (self.indices, self.reason)
+
+
+def _restore_batch_error(
+    indices: tuple[int, ...], reason: BatchFailureReason
+) -> BatchOperationError:
+    return BatchOperationError(indices, reason=reason)

@@ -6,7 +6,7 @@ import base64
 import os
 import re
 from binascii import Error as Base64Error
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -17,6 +17,8 @@ from urllib.parse import urlsplit
 
 from .errors import (
     BackendUnavailableError,
+    BatchFailureReason,
+    BatchOperationError,
     ConfigurationError,
     InvalidCiphertextError,
     RetryableTransportError,
@@ -398,13 +400,29 @@ def _borrow(profile: VaultProfile) -> Generator[VaultHTTP, None, None]:
 class VaultTransitBackend:
     """Native Vault ciphertext bytes using one pre-provisioned non-derived Transit key."""
 
-    __slots__ = ("_key", "_mount", "_profile")
+    __slots__ = ("_key", "_max_batch_bytes", "_max_batch_items", "_mount", "_profile")
 
-    def __init__(self, profile: VaultProfile, *, key: str, mount: str = "transit") -> None:
+    def __init__(
+        self,
+        profile: VaultProfile,
+        *,
+        key: str,
+        mount: str = "transit",
+        max_batch_items: int = 128,
+        max_batch_bytes: int = 256 * 1024,
+    ) -> None:
+        from ._vault_batch import MAX_BATCH_BYTES, MAX_BATCH_ITEMS
+
         if not isinstance(profile, VaultProfile):
             raise ConfigurationError("A VaultProfile is required.")
         if any(not isinstance(s, str) or not _SEGMENT.fullmatch(s) for s in (key, mount)):
             raise ConfigurationError("Invalid Vault key or mount name.")
+        if type(max_batch_items) is not int or not 1 <= max_batch_items <= MAX_BATCH_ITEMS:
+            raise ConfigurationError("Invalid Vault maximum batch item count.")
+        if type(max_batch_bytes) is not int or not 1 <= max_batch_bytes <= MAX_BATCH_BYTES:
+            raise ConfigurationError("Invalid Vault maximum batch body size.")
+        self._max_batch_items = max_batch_items
+        self._max_batch_bytes = max_batch_bytes
         self._profile, self._mount, self._key = profile, mount, key
 
     def encrypt(self, plaintext: bytes) -> bytes:
@@ -432,6 +450,77 @@ class VaultTransitBackend:
         return _decrypt_output(
             await call(self._profile, self._mount, self._key, _decrypt_input(ciphertext), False)
         )
+
+    def encrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
+        return self._many(plaintexts, True)
+
+    def decrypt_many(self, ciphertexts: Sequence[bytes]) -> list[bytes]:
+        return self._many(ciphertexts, False)
+
+    async def aencrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
+        return await self._amany(plaintexts, True)
+
+    async def adecrypt_many(self, ciphertexts: Sequence[bytes]) -> list[bytes]:
+        return await self._amany(ciphertexts, False)
+
+    def _many(self, values: Sequence[bytes], encrypt: bool) -> list[bytes]:
+        from ._vault_batch import plan
+
+        result: list[bytes] = []
+        for batch in plan(values, self._max_batch_items, self._max_batch_bytes, encrypt):
+            try:
+                with _borrow(self._profile) as client:
+                    result.extend(client.batch(self._mount, self._key, batch))
+                continue
+            except RetryableTransportError:
+                reason = BatchFailureReason.RETRYABLE_TRANSPORT
+            except BackendUnavailableError:
+                reason = BatchFailureReason.BACKEND_UNAVAILABLE
+            # Transport.batch maps errors at/after dispatch to the real chunk.
+            # Pool, opening, handoff and AppRole failures have attempted no items.
+            raise BatchOperationError((), reason=reason)
+        return result
+
+    async def _amany(self, values: Sequence[bytes], encrypt: bool) -> list[bytes]:
+        from asyncio import TimeoutError, to_thread, wait_for
+
+        from ._vault_async import batch_call
+        from ._vault_batch import plan
+
+        # Snapshot mutable builtins before yielding. Custom sequences are
+        # materialized by plan() in the worker under the same planning deadline.
+        if type(values) is list or type(values) is tuple:
+            values = tuple(values)
+            if not values:
+                return []
+        # Whole-input local format/size preflight can process many items. Never
+        # run that work in an ASGI event loop; the worker performs no Vault I/O.
+        timed_out = False
+        frozen = None
+        try:
+            frozen = await wait_for(
+                to_thread(plan, values, self._max_batch_items, self._max_batch_bytes, encrypt),
+                self._profile.timeout,
+            )
+        except TimeoutError:
+            timed_out = True
+        if timed_out:
+            # Nothing has been sent yet. Do not invent attempted indices.
+            raise BatchOperationError((), reason=BatchFailureReason.RETRYABLE_TRANSPORT)
+        assert frozen is not None
+        result: list[bytes] = []
+        for batch in frozen:
+            try:
+                result.extend(await batch_call(self._profile, self._mount, self._key, batch))
+                continue
+            except RetryableTransportError:
+                reason = BatchFailureReason.RETRYABLE_TRANSPORT
+            except BackendUnavailableError:
+                reason = BatchFailureReason.BACKEND_UNAVAILABLE
+            # Transport.batch maps errors at/after dispatch to the real chunk.
+            # Pool, opening, handoff and AppRole failures have attempted no items.
+            raise BatchOperationError((), reason=reason)
+        return result
 
 
 async def aclose_vault_clients(profile: VaultProfile | None = None) -> None:

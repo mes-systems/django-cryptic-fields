@@ -57,9 +57,29 @@ description: Guide safe adoption of django-cryptic-fields in a consuming Django 
   use an offload adapter for a connection that requires a particular thread.
   Cancellation does not undo a thread or network operation that already started;
   do not automatically repeat an operation with an uncertain outcome.
-- The async methods are explicit calls on single byte values, not asynchronous
-  field hooks. Do not imply that changing a Django view to async will batch ORM
-  work or make field access safe for hidden network I/O.
+- These are explicit byte operations, not asynchronous field hooks. Do not imply
+  that changing a Django view to async will make field access safe for hidden
+  network I/O.
+
+## Batch byte operations explicitly
+
+- When the installed version supports it, use `encrypt_many` and `decrypt_many`,
+  or await `aencrypt_many` and `adecrypt_many`. Pass a bounded sequence of
+  `bytes` via the configured registry. Preserve input order and repeated values;
+  never assume randomized ciphertext for equal inputs is identical.
+- For Vault, size each chunk with `max_batch_items` and `max_batch_bytes`.
+  Account for the actual JSON body, including Base64 expansion and framing.
+  An empty batch does not contact Vault. Local format and size preflight
+  checks run before the first request.
+- Handle `BatchOperationError` using its `reason` and zero-based `indices`.
+  An empty tuple is not proof of no side effects; absent positions are not
+  successful results. Log only the reason and indices, never values, raw
+  provider bodies or captured local variables. Do not write a partial result or
+  automatically replay an uncertain batch. Keep storage transactions and
+  resumption policy separate.
+- Use this API in explicit application jobs. Do not promise automatic ORM
+  grouping or substitute decryption plus encryption for native rewrap.
+  See [the README batch example](../../README.md#explicit-batches).
 
 ## Change a field or query
 

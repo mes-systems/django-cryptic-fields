@@ -7,7 +7,8 @@ import ssl
 
 import httpx
 
-from .errors import BackendUnavailableError, RetryableTransportError
+from ._vault_batch import DETAIL_STATUSES, VaultBatch, parse
+from .errors import BackendUnavailableError, BatchFailureReason, RetryableTransportError
 from .vault import _MAX_CLIENTS, VaultAppRole, VaultProfile, _credential
 
 
@@ -109,3 +110,46 @@ class VaultAsyncHTTP:
         if not isinstance(result, str):
             raise BackendUnavailableError("Vault returned invalid Transit data.")
         return result
+
+    async def batch(self, mount: str, key: str, batch: VaultBatch, token: str) -> list[bytes]:
+        op = "encrypt" if batch.encrypt else "decrypt"
+
+        async def receive() -> tuple[int, bytes]:
+            async with self.client.stream(
+                "POST",
+                f"/v1/{mount}/{op}/{key}",
+                content=batch.body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Vault-Token": token,
+                    "Accept-Encoding": "identity",
+                },
+            ) as response:
+                raw = bytearray()
+                if response.status_code in DETAIL_STATUSES:
+                    if response.headers.get("Content-Encoding", "").lower() not in ("", "identity"):
+                        raise batch.fail(BatchFailureReason.INVALID_RESULT)
+                    async for part in response.aiter_bytes(chunk_size=64 * 1024):
+                        if len(raw) + len(part) > batch.response_limit:
+                            raise batch.fail(BatchFailureReason.INVALID_RESULT)
+                        raw.extend(part)
+                return response.status_code, bytes(raw)
+
+        retryable = False
+        try:
+            status, data = await asyncio.wait_for(receive(), self.timeout)
+            return parse(batch, status, data)
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            retryable = True
+        except httpx.NetworkError as exc:
+            retryable = not _tls_failure(exc)
+        except httpx.RemoteProtocolError as exc:
+            retryable = exc.args == ("Server disconnected without sending a response.",)
+        except (httpx.HTTPError, OSError, ValueError):
+            pass
+        reason = (
+            BatchFailureReason.RETRYABLE_TRANSPORT
+            if retryable
+            else BatchFailureReason.BACKEND_UNAVAILABLE
+        )
+        raise batch.fail(reason)

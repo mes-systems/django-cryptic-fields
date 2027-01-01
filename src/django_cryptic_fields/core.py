@@ -2,16 +2,20 @@
 
 import os
 from asyncio import to_thread, wrap_future
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from re import compile
 from types import MappingProxyType
-from typing import Protocol, TypeGuard
+from typing import Protocol, TypeGuard, TypeVar
 from weakref import WeakSet
 
+from ._batch import async_batch, async_batch_values, batch_values, snapshot_batch, sync_batch
 from ._sync_gate import SyncGate
 from .errors import ConfigurationError
 
 _NAME = compile(r"[A-Za-z][A-Za-z0-9._-]{0,62}")
+_Input = TypeVar("_Input")
+_Result = TypeVar("_Result")
 
 
 class CryptoBackend(Protocol):
@@ -30,6 +34,41 @@ class AsyncCryptoBackend(CryptoBackend, Protocol):
     async def adecrypt(self, ciphertext: bytes) -> bytes: ...
 
 
+class BatchCryptoBackend(CryptoBackend, Protocol):
+    """Optional sync batch pair with ordered, complete results.
+
+    For a backend with its own async API, calls may overlap. Implementations
+    must keep each returned list stable so another call cannot change it.
+    """
+
+    def encrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]: ...
+
+    def decrypt_many(self, ciphertexts: Sequence[bytes]) -> list[bytes]: ...
+
+
+class AsyncBatchCryptoBackend(AsyncCryptoBackend, Protocol):
+    """Optional native async batch pair, independent of synchronous batch support.
+
+    Calls may overlap; return a list another call cannot modify.
+    """
+
+    async def aencrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]: ...
+
+    async def adecrypt_many(self, ciphertexts: Sequence[bytes]) -> list[bytes]: ...
+
+
+def _has_sync_batch(backend: CryptoBackend) -> TypeGuard[BatchCryptoBackend]:
+    return callable(getattr(backend, "encrypt_many", None)) and callable(
+        getattr(backend, "decrypt_many", None)
+    )
+
+
+def _has_async_batch(backend: AsyncCryptoBackend) -> TypeGuard[AsyncBatchCryptoBackend]:
+    return callable(getattr(backend, "aencrypt_many", None)) and callable(
+        getattr(backend, "adecrypt_many", None)
+    )
+
+
 def _has_async(backend: CryptoBackend) -> TypeGuard[AsyncCryptoBackend]:
     return callable(getattr(backend, "aencrypt", None)) and callable(
         getattr(backend, "adecrypt", None)
@@ -44,21 +83,21 @@ class _ThreadedBackend:
         self._gate = SyncGate()
         _threaded_backends.add(self)
 
-    def _call(self, operation: Callable[[bytes], bytes], value: bytes) -> bytes:
+    def _call(self, operation: Callable[[_Input], _Result], value: _Input) -> _Result:
         gate = self._gate
         if gate.is_owner():
             return operation(value)
         ready = gate.request(sync=True)
         try:
             ready.result()
-            dispatched, result = gate.run(ready, operation, value, sync=True)
-            if not dispatched:
+            result = gate.run(ready, operation, value, sync=True)
+            if result is None:
                 raise RuntimeError("Synchronous backend admission was lost.")
-            return result
+            return result[0]
         finally:
             gate.withdraw(ready)
 
-    async def _acall(self, operation: Callable[[bytes], bytes], value: bytes) -> bytes:
+    async def _acall(self, operation: Callable[[_Input], _Result], value: _Input) -> _Result:
         gate = self._gate
         while True:
             ready = gate.request(sync=False)
@@ -66,9 +105,9 @@ class _ThreadedBackend:
                 # Await admission before submitting a worker, never wait on
                 # another operation inside that executor.
                 await wrap_future(ready)
-                dispatched, result = await to_thread(gate.run, ready, operation, value, sync=False)
-                if dispatched:
-                    return result
+                result = await to_thread(gate.run, ready, operation, value, sync=False)
+                if result is not None:
+                    return result[0]
                 # A sync caller may have acquired priority before this worker
                 # started; in that case, rejoin admission without retrying I/O.
             finally:
@@ -85,6 +124,28 @@ class _ThreadedBackend:
 
     async def adecrypt(self, ciphertext: bytes) -> bytes:
         return await self._acall(self._backend.decrypt, ciphertext)
+
+
+class _ThreadedBatchBackend(_ThreadedBackend):
+    def __init__(self, backend: BatchCryptoBackend) -> None:
+        super().__init__(backend)
+        self._batch_backend = backend
+
+    def encrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
+        return self._call(partial(snapshot_batch, self._batch_backend.encrypt_many), plaintexts)
+
+    def decrypt_many(self, ciphertexts: Sequence[bytes]) -> list[bytes]:
+        return self._call(partial(snapshot_batch, self._batch_backend.decrypt_many), ciphertexts)
+
+    async def aencrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
+        return await self._acall(
+            partial(snapshot_batch, self._batch_backend.encrypt_many), plaintexts
+        )
+
+    async def adecrypt_many(self, ciphertexts: Sequence[bytes]) -> list[bytes]:
+        return await self._acall(
+            partial(snapshot_batch, self._batch_backend.decrypt_many), ciphertexts
+        )
 
 
 _threaded_backends: WeakSet[_ThreadedBackend] = WeakSet()
@@ -138,7 +199,12 @@ class BackendRegistry:
         for name, backend in copied.items():
             identity = id(backend)
             if identity not in adapters:
-                adapters[identity] = backend if _has_async(backend) else _ThreadedBackend(backend)
+                if _has_async(backend):
+                    adapters[identity] = backend
+                elif _has_sync_batch(backend):
+                    adapters[identity] = _ThreadedBatchBackend(backend)
+                else:
+                    adapters[identity] = _ThreadedBackend(backend)
             routes[name] = adapters[identity]
         self._backends = MappingProxyType(routes)
 
@@ -175,3 +241,47 @@ class BackendRegistry:
         if not isinstance(ciphertext, bytes):
             raise TypeError("Ciphertext must be bytes.")
         return await self._resolve(backend).adecrypt(ciphertext)
+
+    def encrypt_many(
+        self, plaintexts: Sequence[bytes], *, backend: str | None = None
+    ) -> list[bytes]:
+        """Encrypt a sequence in order, or raise without returning any result."""
+        inputs = batch_values(plaintexts)
+        current = self._resolve(backend)
+        if not inputs:
+            return []
+        native = current.encrypt_many if _has_sync_batch(current) else None
+        return sync_batch(inputs, current.encrypt, native)
+
+    def decrypt_many(
+        self, ciphertexts: Sequence[bytes], *, backend: str | None = None
+    ) -> list[bytes]:
+        """Decrypt a sequence in order, or raise without returning any result."""
+        inputs = batch_values(ciphertexts)
+        current = self._resolve(backend)
+        if not inputs:
+            return []
+        native = current.decrypt_many if _has_sync_batch(current) else None
+        return sync_batch(inputs, current.decrypt, native)
+
+    async def aencrypt_many(
+        self, plaintexts: Sequence[bytes], *, backend: str | None = None
+    ) -> list[bytes]:
+        """Encrypt without blocking on legacy implementations, in original order."""
+        inputs = await async_batch_values(plaintexts)
+        current = self._resolve(backend)
+        if not inputs:
+            return []
+        native = current.aencrypt_many if _has_async_batch(current) else None
+        return await async_batch(inputs, current.aencrypt, native)
+
+    async def adecrypt_many(
+        self, ciphertexts: Sequence[bytes], *, backend: str | None = None
+    ) -> list[bytes]:
+        """Decrypt without blocking on legacy implementations, in original order."""
+        inputs = await async_batch_values(ciphertexts)
+        current = self._resolve(backend)
+        if not inputs:
+            return []
+        native = current.adecrypt_many if _has_async_batch(current) else None
+        return await async_batch(inputs, current.adecrypt, native)

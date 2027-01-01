@@ -1,6 +1,20 @@
 from typing import assert_type
 
-from django_cryptic_fields import AsyncCryptoBackend, BackendRegistry, CryptoBackend, FernetBackend
+from django_cryptic_fields import (
+    AsyncBatchCryptoBackend,
+    AsyncCryptoBackend,
+    BackendRegistry,
+    BatchCryptoBackend,
+    CryptoBackend,
+    FernetBackend,
+)
+from django_cryptic_fields.vault import VaultTransitBackend
+
+
+def batch_capabilities(
+    backend: VaultTransitBackend,
+) -> tuple[BatchCryptoBackend, AsyncBatchCryptoBackend]:
+    return backend, backend
 
 
 def use_registry(key: bytes, plaintext: bytes) -> None:
@@ -8,6 +22,8 @@ def use_registry(key: bytes, plaintext: bytes) -> None:
     registry = BackendRegistry({"local": local}, default="local")
     encrypted = assert_type(registry.encrypt(plaintext, backend="local"), bytes)
     assert_type(registry.decrypt(encrypted), bytes)
+    batch = assert_type(registry.encrypt_many([plaintext], backend="local"), list[bytes])
+    assert_type(registry.decrypt_many(batch), list[bytes])
 
 
 async def use_registry_async(key: bytes, plaintext: bytes) -> None:
@@ -15,3 +31,5 @@ async def use_registry_async(key: bytes, plaintext: bytes) -> None:
     registry = BackendRegistry({"local": local}, default="local")
     encrypted = assert_type(await registry.aencrypt(plaintext, backend="local"), bytes)
     assert_type(await registry.adecrypt(encrypted), bytes)
+    batch = assert_type(await registry.aencrypt_many([plaintext], backend="local"), list[bytes])
+    assert_type(await registry.adecrypt_many(batch), list[bytes])
