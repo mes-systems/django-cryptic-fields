@@ -34,6 +34,10 @@ description: Guide safe adoption of django-cryptic-fields in a consuming Django 
 - Before choosing local AES-256-GCM, identify who enforces the deployment-wide
   key usage budget and how readers select the original key after rotation.
   See [the AES-256-GCM format and limits](../../README.md#local-aes-256-gcm).
+- For XChaCha20-Poly1305, verify that the consuming environment includes the
+  `xchacha` extra, has a dedicated key and can safely resume writes after a
+  restore. Do not substitute IETF ChaCha20-Poly1305 or supply a nonce.
+  See [the XChaCha format and recovery limit](../../README.md#local-xchacha20-poly1305).
 - If using DCF v1 envelopes, select the adapter explicitly; do not treat an
   outer header as authoritative or probe other formats on failure. Before
   activation, establish reader-first rollout across all consumers and a

@@ -21,6 +21,7 @@ from .errors import (
     RetryableTransportError,
 )
 from .fernet import FernetBackend
+from .xchacha import XChaCha20Poly1305Backend
 
 __all__ = [
     "AESGCMBackend",
@@ -42,4 +43,5 @@ __all__ = [
     "KeyringSnapshot",
     "RetryableTransportError",
     "RouteIdentity",
+    "XChaCha20Poly1305Backend",
 ]

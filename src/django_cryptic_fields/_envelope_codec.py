@@ -10,8 +10,9 @@ from .errors import ConfigurationError, InvalidCiphertextError
 class EnvelopeSuite(Enum):
     FERNET = 1
     AES_256_GCM = 2
-    # Value 3 is reserved and must not parse as a supported suite.
+    # Value 3 remains reserved for IETF ChaCha20-Poly1305 (96-bit nonce).
     VAULT_TRANSIT = 4
+    XCHACHA20_POLY1305 = 5
 
 
 _OUTER = b"DCF\x01"

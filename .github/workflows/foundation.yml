@@ -17,19 +17,19 @@ jobs:
       matrix:
         include:
           - {python: '3.10', django: '>=5.2,<5.3'}
-          - {python: '3.11', django: '>=5.2,<5.3'}
+          - {python: '3.11', django: '>=5.2,<5.3', xchacha: latest}
           - {python: '3.12', django: '>=5.2,<5.3'}
           - {python: '3.12', django: '>=6.0,<6.1'}
-          - {python: '3.12', django: '>=6.1,<6.2'}
+          - {python: '3.12', django: '>=6.1,<6.2', xchacha: latest}
           - {python: '3.13', django: '>=5.2,<5.3'}
           - {python: '3.13', django: '>=6.0,<6.1'}
-          - {python: '3.13', django: '>=6.1,<6.2'}
+          - {python: '3.13', django: '>=6.1,<6.2', xchacha: latest}
           - {python: '3.14', django: '>=5.2.8,<5.3'}
           - {python: '3.14', django: '>=6.0,<6.1'}
-          - {python: '3.14', django: '>=6.1,<6.2'}
-          - {python: '3.15', django: '>=6.1.3,<6.2'}
+          - {python: '3.14', django: '>=6.1,<6.2', xchacha: latest}
+          - {python: '3.15', django: '>=6.1.3,<6.2', xchacha: latest}
           # Isolated install floors, not production dependency recommendations.
-          - {python: '3.10', django: '==5.2', crypto-floor: '51.0.0'}
+          - {python: '3.10', django: '==5.2', crypto-floor: '51.0.0', xchacha: floor}
           - {python: '3.14', django: '==5.2.8', crypto-floor: '51.0.0'}
           - {python: '3.15', django: '==6.1.3', crypto-floor: '51.0.0'}
     name: Python ${{ matrix.python }} / Django ${{ matrix.django }}
@@ -46,13 +46,49 @@ jobs:
           CRYPTO_FLOOR: ${{ matrix['crypto-floor'] }}
         run: |
           set -eu
+          python -m venv "$RUNNER_TEMP/dcf-compat"
+          py="$RUNNER_TEMP/dcf-compat/bin/python"
           printf 'Django%s\n' "$DJANGO_RANGE" > "$RUNNER_TEMP/constraints.txt"
           if [ -n "$CRYPTO_FLOOR" ]; then
               printf 'cryptography==%s\n' "$CRYPTO_FLOOR" >> "$RUNNER_TEMP/constraints.txt"
           fi
-          python -m pip install --only-binary=cryptography -c "$RUNNER_TEMP/constraints.txt" .
-          python -m pip check
-          python -I -m unittest discover -s tests -v
+          "$py" -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/dcf-wheels" .
+          "$py" -m pip install --only-binary=cryptography -c "$RUNNER_TEMP/constraints.txt" "$RUNNER_TEMP/dcf-wheels/"*.whl
+          "$py" -m pip check
+          "$py" -I -m unittest discover -s tests -v
+      # Six existing jobs cover all supported Python minors; do not repeat this
+      # on every Django version or let optional skips count as extra coverage.
+      - name: Exercise XChaCha from the same wheel without the Vault extra
+        if: matrix.xchacha != ''
+        env:
+          XCHACHA_EDGE: ${{ matrix.xchacha }}
+        run: |
+          set -eu
+          py="$RUNNER_TEMP/dcf-compat/bin/python"
+          set -- "$RUNNER_TEMP/dcf-wheels/"*.whl
+          test "$#" -eq 1
+          if [ "$XCHACHA_EDGE" = floor ]; then
+              printf '%s\n' 'PyNaCl==1.6.2' >> "$RUNNER_TEMP/constraints.txt"
+          fi
+          "$py" -m pip install --only-binary=cryptography,PyNaCl,cffi -c "$RUNNER_TEMP/constraints.txt" "$1[xchacha]"
+          "$py" -m pip check
+          "$py" -I - "$GITHUB_WORKSPACE/tests" <<'PY'
+          import sys
+          import unittest
+          from importlib.util import find_spec
+
+          from django_cryptic_fields import XChaCha20Poly1305Backend
+
+          assert find_spec("hvac") is None
+          assert find_spec("nacl") is not None
+          assert not any(name == "nacl" or name.startswith("nacl.") for name in sys.modules)
+          sys.path.insert(0, sys.argv[1])
+          for name in ("test_xchacha_raw", "test_xchacha_contract"):
+              suite = unittest.defaultTestLoader.loadTestsFromName(name)
+              result = unittest.TextTestRunner(verbosity=2).run(suite)
+              if not result.testsRun or not result.wasSuccessful() or result.skipped:
+                  raise SystemExit(1)
+          PY
 
   package:
     runs-on: ubuntu-latest
@@ -75,15 +111,23 @@ jobs:
           "$RUNNER_TEMP/dcf-installed/bin/python" -m pip install --only-binary=cryptography "$RUNNER_TEMP/distributions/"*.whl
           "$RUNNER_TEMP/dcf-installed/bin/python" -m pip check
           "$RUNNER_TEMP/dcf-installed/bin/python" -I -m unittest discover -s tests -v
-      - name: Verify the base wheel does not install hvac
+      - name: Verify the base wheel works without either optional provider
         run: |
-          "$RUNNER_TEMP/dcf-installed/bin/python" -I -c "from importlib.util import find_spec; assert find_spec('hvac') is None"
+          "$RUNNER_TEMP/dcf-installed/bin/python" -I -c "from importlib.util import find_spec; from django_cryptic_fields import XChaCha20Poly1305Backend; assert find_spec('nacl') is None and find_spec('hvac') is None"
       - name: Exercise the Vault extra from the same wheel
         run: |
           set -eu
           set -- "$RUNNER_TEMP/distributions/"*.whl
           "$RUNNER_TEMP/dcf-installed/bin/python" -m pip install "$1[vault]"
           "$RUNNER_TEMP/dcf-installed/bin/python" -m pip check
+          "$RUNNER_TEMP/dcf-installed/bin/python" -I -c "from importlib.util import find_spec; assert find_spec('nacl') is None"
           "$RUNNER_TEMP/dcf-installed/bin/python" -I -m unittest discover -s tests -v
-      - name: Type-check package and tests including optional integration
+      - name: Exercise both optional providers together
+        run: |
+          set -eu
+          set -- "$RUNNER_TEMP/distributions/"*.whl
+          "$RUNNER_TEMP/dcf-installed/bin/python" -m pip install --only-binary=PyNaCl,cffi "$1[vault,xchacha]"
+          "$RUNNER_TEMP/dcf-installed/bin/python" -m pip check
+          "$RUNNER_TEMP/dcf-installed/bin/python" -I -m unittest discover -s tests -v
+      - name: Type-check package and tests including optional integrations
         run: ty check --error-on-warning --python "$RUNNER_TEMP/dcf-installed/bin/python" src tests
