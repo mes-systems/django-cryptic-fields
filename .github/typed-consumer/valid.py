@@ -7,7 +7,12 @@ from django_cryptic_fields import (
     BackendRegistry,
     BatchCryptoBackend,
     CryptoBackend,
+    EnvelopeBackend,
+    EnvelopeLimits,
+    EnvelopeSuite,
     FernetBackend,
+    KeyringSnapshot,
+    RouteIdentity,
 )
 from django_cryptic_fields.vault import VaultTransitBackend
 
@@ -21,6 +26,23 @@ def batch_capabilities(
 def aes_registry(raw_key: bytes) -> BackendRegistry:
     backend: AsyncCryptoBackend = AESGCMBackend(key=raw_key)
     return BackendRegistry({"aes": backend}, default="aes")
+
+
+def envelope_backend(raw_key: bytes) -> EnvelopeBackend:
+    route = RouteIdentity(EnvelopeSuite.AES_256_GCM, "invoices", 1)
+    return EnvelopeBackend(
+        keyring=KeyringSnapshot(active=route, routes={route: "local"}),
+        backends={"local": AESGCMBackend(raw_key)},
+        policy_id="billing",
+        purpose="invoices",
+        limits=EnvelopeLimits(),
+    )
+
+
+def envelope_capabilities(
+    backend: EnvelopeBackend,
+) -> tuple[CryptoBackend, AsyncCryptoBackend, BatchCryptoBackend, AsyncBatchCryptoBackend]:
+    return backend, backend, backend, backend
 
 
 def use_registry(key: bytes, plaintext: bytes) -> None:

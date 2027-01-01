@@ -425,6 +425,18 @@ class VaultTransitBackend:
         self._max_batch_bytes = max_batch_bytes
         self._profile, self._mount, self._key = profile, mount, key
 
+    @staticmethod
+    def _preflight_envelope_ciphertext(ciphertext: bytes) -> None:
+        if not isinstance(ciphertext, bytes):
+            raise TypeError("Ciphertext must be bytes.")
+        if not _is_native_token(ciphertext):
+            raise InvalidCiphertextError("Invalid Vault ciphertext format.")
+
+    def _preflight_envelope_batch(self, values: tuple[bytes, ...], *, encrypt: bool) -> None:
+        from ._vault_batch import preflight
+
+        preflight(values, self._max_batch_bytes, encrypt)
+
     def encrypt(self, plaintext: bytes) -> bytes:
         value = _encrypt_input(plaintext)
         with _borrow(self._profile) as client:
@@ -432,7 +444,8 @@ class VaultTransitBackend:
         return _encrypt_output(token)
 
     def decrypt(self, ciphertext: bytes) -> bytes:
-        value = _decrypt_input(ciphertext)
+        self._preflight_envelope_ciphertext(ciphertext)
+        value = ciphertext.decode("ascii")
         with _borrow(self._profile) as client:
             encoded = client.call(self._mount, self._key, value, False)
         return _decrypt_output(encoded)
@@ -447,8 +460,9 @@ class VaultTransitBackend:
     async def adecrypt(self, ciphertext: bytes) -> bytes:
         from ._vault_async import call
 
+        self._preflight_envelope_ciphertext(ciphertext)
         return _decrypt_output(
-            await call(self._profile, self._mount, self._key, _decrypt_input(ciphertext), False)
+            await call(self._profile, self._mount, self._key, ciphertext.decode("ascii"), False)
         )
 
     def encrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
@@ -534,14 +548,6 @@ def _encrypt_input(plaintext: bytes) -> str:
     if not isinstance(plaintext, bytes):
         raise TypeError("Plaintext must be bytes.")
     return base64.b64encode(plaintext).decode("ascii")
-
-
-def _decrypt_input(ciphertext: bytes) -> str:
-    if not isinstance(ciphertext, bytes):
-        raise TypeError("Ciphertext must be bytes.")
-    if not _is_native_token(ciphertext):
-        raise InvalidCiphertextError("Invalid Vault ciphertext format.")
-    return ciphertext.decode("ascii")
 
 
 def _encrypt_output(token: str) -> bytes:

@@ -34,6 +34,11 @@ description: Guide safe adoption of django-cryptic-fields in a consuming Django 
 - Before choosing local AES-256-GCM, identify who enforces the deployment-wide
   key usage budget and how readers select the original key after rotation.
   See [the AES-256-GCM format and limits](../../README.md#local-aes-256-gcm).
+- If using DCF v1 envelopes, select the adapter explicitly; do not treat an
+  outer header as authoritative or probe other formats on failure. Before
+  activation, establish reader-first rollout across all consumers and a
+  separate key for each route; verify policy/purpose, admission limits and
+  the retained read mapping. See the [envelope API](../../README.md#dcf-v1-envelopes).
 - Separate how existing values are read from how new values are written. Check
   the default and any field override. Do not add a write fallback to mask an
   outage, generate substitute production keys, silently relax guarantees, or

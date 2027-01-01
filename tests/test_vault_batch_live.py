@@ -15,6 +15,10 @@ from urllib.parse import urlsplit
 
 from test_vault_live import _stop
 
+from django_cryptic_fields import AESGCMBackend, InvalidCiphertextError
+from django_cryptic_fields._envelope import EnvelopeBackend
+from django_cryptic_fields._envelope_codec import EnvelopeSuite, RouteIdentity, encode_header
+from django_cryptic_fields._keyring import KeyringSnapshot
 from django_cryptic_fields.errors import BatchFailureReason, BatchOperationError
 from django_cryptic_fields.vault import (
     VaultProfile,
@@ -25,6 +29,110 @@ from django_cryptic_fields.vault import (
 
 
 class DisposableVaultBatchTests(unittest.TestCase):
+    async def _verify_envelope_with_live_vault(self, backend, setup, events):
+        # Reuse the same restricted client and disposable TLS server. A reader-first
+        # deployment enables the new route before any writer changes suites.
+        local_route = RouteIdentity(EnvelopeSuite.AES_256_GCM, "local", 1)
+        vault_route = RouteIdentity(EnvelopeSuite.VAULT_TRANSIT, "transit", 1)
+        original = KeyringSnapshot(active=local_route, routes={local_route: "local"})
+        staged_ring = original.stage(vault_route, "remote")
+        active_ring = staged_ring.activate(vault_route)
+        local_backend = AESGCMBackend(os.urandom(32))
+        backends = {"local": local_backend, "remote": backend}
+        before = EnvelopeBackend(
+            keyring=original,
+            backends={"local": local_backend},
+            policy_id="billing",
+            purpose="invoice",
+        )
+        staged = EnvelopeBackend(
+            keyring=staged_ring, backends=backends, policy_id="billing", purpose="invoice"
+        )
+        writer = EnvelopeBackend(
+            keyring=active_ring, backends=backends, policy_id="billing", purpose="invoice"
+        )
+
+        events.clear()
+        old_local = before.encrypt(b"local")
+        staged_local = staged.encrypt(b"still-local")
+        self.assertEqual(before.decrypt(staged_local), b"still-local")
+        self.assertEqual(events, [])
+
+        first_values = [b"", b"\x00\xffinvoice"]
+        first = await asyncio.to_thread(writer.encrypt_many, first_values)
+        self.assertEqual(events, [("sync", "encrypt", 2, 200)])
+        header = encode_header(vault_route)
+        self.assertTrue(all(token.startswith(header + b"vault:v1:") for token in first))
+        events.clear()
+        with self.assertRaises(InvalidCiphertextError):
+            before.decrypt(first[0])
+        self.assertEqual(events, [])
+        self.assertEqual(
+            await asyncio.to_thread(staged.decrypt_many, [old_local, *first]),
+            [b"local", *first_values],
+        )
+        self.assertEqual(events, [("sync", "decrypt", 2, 200)])
+
+        # Rotate actual Transit material, not the DCF route/version. The fixture
+        # admin does this one privileged operation; the adapter still only has
+        # the scoped encrypt/decrypt capability established by the original test.
+        events.clear()
+        rotation = await asyncio.to_thread(setup, "transit/keys/invoices/rotate")
+        self.assertEqual(events, [("sync", "unexpected", None, rotation.status_code)])
+        events.clear()
+        fresh = await writer.aencrypt_many([b"same", b"same"])
+        self.assertEqual(events, [("async", "encrypt", 2, 200)])
+        self.assertTrue(all(token.startswith(header + b"vault:v2:") for token in fresh))
+
+        mixed = [
+            first[1],
+            old_local,
+            fresh[1],
+            first[0],
+            fresh[0],
+            old_local,
+            fresh[1],
+            staged_local,
+        ]
+        expected = [
+            first_values[1],
+            b"local",
+            b"same",
+            b"",
+            b"same",
+            b"local",
+            b"same",
+            b"still-local",
+        ]
+        events.clear()
+        self.assertEqual(await staged.adecrypt_many(mixed), expected)
+        self.assertEqual(await asyncio.to_thread(writer.decrypt_many, mixed), expected)
+        self.assertEqual(
+            events,
+            [(mode, "decrypt", count, 200) for mode in ("async", "sync") for count in (2, 2, 1)],
+        )
+
+        # A genuine authenticated native ciphertext can still be wrong for
+        # this application purpose. A successful Vault reply is not sufficient.
+        events.clear()
+        wrong = EnvelopeBackend(
+            keyring=active_ring, backends=backends, policy_id="billing", purpose="receipt"
+        )
+        with self.assertRaises(BatchOperationError) as failed:
+            await wrong.adecrypt_many([fresh[0]])
+        self.assertEqual(failed.exception.indices, (0,))
+        self.assertIs(failed.exception.reason, BatchFailureReason.INVALID_CIPHERTEXT)
+        self.assertEqual(events, [("async", "decrypt", 1, 200)])
+
+        # An invalid final AES record must prevent even the earlier valid Vault
+        # group (which would need multiple native requests) from dispatching.
+        events.clear()
+        with self.assertRaises(BatchOperationError) as invalid:
+            await writer.adecrypt_many([*first, *fresh, encode_header(local_route) + b"x"])
+        self.assertEqual(invalid.exception.indices, (4,))
+        self.assertIs(invalid.exception.reason, BatchFailureReason.INVALID_CIPHERTEXT)
+        self.assertEqual(events, [])
+
     @unittest.skipUnless(os.environ.get("DCF_TEST_VAULT_BINARY"), "requires a local Vault binary")
     def test_batch_and_single_interop_and_partial_failure_both_transports(self):
         import httpx
@@ -207,6 +315,7 @@ path "transit/encrypt/receipts" { capabilities = ["update"] }
                                         events,
                                         [("async", "decrypt", 2, status) for status in statuses],
                                     )
+                                await self._verify_envelope_with_live_vault(backend, setup, events)
                             finally:
                                 await aclose_vault_clients()
 

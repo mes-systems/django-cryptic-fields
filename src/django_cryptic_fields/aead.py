@@ -38,16 +38,23 @@ class AESGCMBackend:
         nonce = urandom(_NONCE_BYTES)
         return nonce + self._cipher.encrypt(nonce, plaintext, _AAD)
 
-    def decrypt(self, ciphertext: bytes) -> bytes:
+    @staticmethod
+    def _envelope_ciphertext_bound(plaintext_size: int) -> int:
+        return _NONCE_BYTES + plaintext_size + _TAG_BYTES
+
+    @staticmethod
+    def _preflight_envelope_ciphertext(ciphertext: bytes) -> None:
         if not isinstance(ciphertext, bytes):
             raise TypeError("Ciphertext must be bytes.")
-        if len(ciphertext) >= _NONCE_BYTES + _TAG_BYTES:
-            try:
-                return self._cipher.decrypt(
-                    ciphertext[:_NONCE_BYTES], ciphertext[_NONCE_BYTES:], _AAD
-                )
-            except InvalidTag:
-                pass
+        if len(ciphertext) < _NONCE_BYTES + _TAG_BYTES:
+            raise InvalidCiphertextError("Invalid AES-256-GCM ciphertext.")
+
+    def decrypt(self, ciphertext: bytes) -> bytes:
+        self._preflight_envelope_ciphertext(ciphertext)
+        try:
+            return self._cipher.decrypt(ciphertext[:_NONCE_BYTES], ciphertext[_NONCE_BYTES:], _AAD)
+        except InvalidTag:
+            pass
         raise InvalidCiphertextError("Invalid AES-256-GCM ciphertext.")
 
     async def aencrypt(self, plaintext: bytes) -> bytes:

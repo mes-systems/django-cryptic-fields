@@ -1,5 +1,8 @@
 """Public bytes API for django-cryptic-fields."""
 
+from ._envelope import EnvelopeBackend, EnvelopeLimits
+from ._envelope_codec import EnvelopeSuite, RouteIdentity
+from ._keyring import KeyringSnapshot
 from .aead import AESGCMBackend
 from .core import (
     AsyncBatchCryptoBackend,
@@ -31,7 +34,12 @@ __all__ = [
     "ConfigurationError",
     "CrypticFieldsError",
     "CryptoBackend",
+    "EnvelopeBackend",
+    "EnvelopeLimits",
+    "EnvelopeSuite",
     "FernetBackend",
     "InvalidCiphertextError",
+    "KeyringSnapshot",
     "RetryableTransportError",
+    "RouteIdentity",
 ]
