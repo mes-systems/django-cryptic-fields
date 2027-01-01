@@ -6,6 +6,7 @@ from os import urandom
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from ._bytes import base_bytes, is_bytes
 from ._pqc_policy import check_direct_backend
 from .errors import ConfigurationError, InvalidCiphertextError
 
@@ -36,10 +37,10 @@ class AESGCMBackend:
 
     def encrypt(self, plaintext: bytes) -> bytes:
         check_direct_backend(self, AESGCMBackend)
-        if not isinstance(plaintext, bytes):
+        if not is_bytes(plaintext):
             raise TypeError("Plaintext must be bytes.")
         nonce = urandom(_NONCE_BYTES)
-        return nonce + self._cipher.encrypt(nonce, plaintext, _AAD)
+        return nonce + self._cipher.encrypt(nonce, base_bytes(plaintext), _AAD)
 
     @staticmethod
     def _envelope_ciphertext_bound(plaintext_size: int) -> int:
@@ -47,14 +48,15 @@ class AESGCMBackend:
 
     @staticmethod
     def _preflight_envelope_ciphertext(ciphertext: bytes) -> None:
-        if not isinstance(ciphertext, bytes):
+        if not is_bytes(ciphertext):
             raise TypeError("Ciphertext must be bytes.")
-        if len(ciphertext) < _NONCE_BYTES + _TAG_BYTES:
+        if bytes.__len__(ciphertext) < _NONCE_BYTES + _TAG_BYTES:
             raise InvalidCiphertextError("Invalid AES-256-GCM ciphertext.")
 
     def decrypt(self, ciphertext: bytes) -> bytes:
         check_direct_backend(self, AESGCMBackend)
         self._preflight_envelope_ciphertext(ciphertext)
+        ciphertext = base_bytes(ciphertext)
         try:
             return self._cipher.decrypt(ciphertext[:_NONCE_BYTES], ciphertext[_NONCE_BYTES:], _AAD)
         except InvalidTag:

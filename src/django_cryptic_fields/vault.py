@@ -5,16 +5,18 @@ from __future__ import annotations
 import base64
 import os
 import re
+from asyncio import TimeoutError, to_thread, wait_for
 from binascii import Error as Base64Error
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from threading import Condition, Lock
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 from urllib.parse import urlsplit
 
+from ._bytes import base_bytes, is_bytes
 from ._pqc_policy import InsecureFallbacks, resolve_pqc_policy
 from .errors import (
     BackendUnavailableError,
@@ -28,7 +30,7 @@ from .errors import (
 if TYPE_CHECKING:
     from asyncio import AbstractEventLoop
 
-    from ._vault_async import LoopClient
+    from ._vault_async import LoopClient, _Donation
     from ._vault_batch import _Plan
     from ._vault_http import VaultHTTP
 
@@ -201,6 +203,7 @@ class _Pool:
     def __init__(self, state: _Clients) -> None:
         self.idle: list[VaultHTTP] = []
         self.total = 0  # idle, borrowed, being constructed, or closing
+        self.failed_sync_closes = 0  # terminal, counted in total until process exit
         self.generation = 0
         self.changed = Condition(state.lock)
         self.flight: Future[None] | None = None
@@ -232,19 +235,64 @@ if hasattr(os, "register_at_fork"):
 
 
 def _dispose(
-    state: _Clients, profile: VaultProfile, pool: _Pool, connection: VaultHTTP | None
-) -> None:
+    state: _Clients,
+    profile: VaultProfile,
+    pool: _Pool,
+    connection: VaultHTTP | None,
+    *,
+    recipient: LoopClient | None = None,
+    donor: _Donation | None = None,
+) -> bool:
+    """Retire one slot, or donate it only on a confirmed physical close."""
     if state is not _clients:
-        return
-    try:
-        if connection is not None:
+        return True  # never touch an inherited transport or lock in the child
+    closed = True
+    if connection is not None:
+        try:
             connection.close()
-    finally:
-        with state.lock:
-            if state.pools.get(profile) is pool:
-                pool.total -= 1
-                if pool.total == 0:
-                    del state.pools[profile]
+        except Exception:  # noqa: BLE001 - retain no transport exception or credentials
+            closed = False
+    with state.lock:
+        _record_disposal(state, profile, pool, closed=closed, recipient=recipient, donor=donor)
+    return closed
+
+
+def _record_disposal(
+    state: _Clients,
+    profile: VaultProfile,
+    pool: _Pool,
+    *,
+    closed: bool,
+    recipient: LoopClient | None = None,
+    donor: _Donation | None = None,
+) -> None:
+    # Metadata lock held. Only the unfinished donation's owner may resolve it.
+    if state.pools.get(profile) is not pool:
+        return
+    if recipient is not None:
+        assert donor is not None
+        if donor not in recipient.retirements:
+            return
+        before = recipient.slots
+        recipient.retirements.remove(donor)
+        if pool.async_clients.get(recipient.loop) is recipient:
+            pool.total += recipient.slots - before
+        else:
+            pool.total -= 1
+    else:
+        pool.total -= 1
+    if not closed:
+        pool.failed_sync_closes += 1
+        pool.total += 1
+    if pool.total == 0:
+        del state.pools[profile]
+
+
+def _pool_full(pool: _Pool) -> None:
+    if pool.failed_sync_closes >= _MAX_CLIENTS:
+        raise BackendUnavailableError("Vault capacity is quarantined after a failed close.")
+    _ask_idle_owner_to_retire(pool)
+    raise RetryableTransportError("Vault Transit client pool is busy.")
 
 
 def _abandon_closed_owner(pool: _Pool, owner: LoopClient) -> None:
@@ -255,8 +303,11 @@ def _abandon_closed_owner(pool: _Pool, owner: LoopClient) -> None:
         return
     if pool.async_leader is owner and pool.flight is not None:
         _complete_auth(pool, pool.generation, pool.flight, None, True, abandoned=True)
+    owner.abandon_queued_donors()
     del pool.async_clients[owner.loop]
-    pool.total -= max(1, owner.active)
+    # Detached worker threads still own their retiring sync slots. They will
+    # either release them or record a terminal close failure themselves.
+    pool.total -= owner.slots - len(owner.retirements)
 
 
 def _ask_idle_owner_to_retire(pool: _Pool) -> None:
@@ -321,6 +372,9 @@ def close_vault_clients(profile: VaultProfile | None = None) -> None:
             pool.idle.clear()
     for name, pool, connection in discarded:
         _dispose(state, name, pool, connection)
+    with state.lock:
+        if any(pool.failed_sync_closes for _, pool in entries):
+            raise BackendUnavailableError("Could not close the Vault HTTP transport.")
 
 
 def _new_client(profile: VaultProfile) -> VaultHTTP:
@@ -467,10 +521,10 @@ def _borrow_connection(
                 # A synchronous caller cannot safely drive or wait on a foreign
                 # event loop. Ask an idle transport's owner to retire it; no implicit
                 # retry and no new connection until the slot is actually released.
-                _ask_idle_owner_to_retire(pool)
-                raise RetryableTransportError("Vault Transit client pool is busy.")
+                _pool_full(pool)
             pool.total += 1
             connection = None
+    operation_failed = True
     try:
         if connection is None:
             connection = _new_client(profile)
@@ -483,6 +537,7 @@ def _borrow_connection(
         if profile._strict_pqc:
             borrowed.check()
         yield connection, borrowed
+        operation_failed = False
     finally:
         if connection is not None and profile.approle is not None:
             connection.set_token(None)
@@ -492,8 +547,8 @@ def _borrow_connection(
                 if pool.generation == generation:
                     pool.idle.append(connection)
                     reuse = True
-        if not reuse:
-            _dispose(state, profile, pool, connection)
+        if not reuse and not _dispose(state, profile, pool, connection) and not operation_failed:
+            raise BackendUnavailableError("Could not close the Vault HTTP transport.")
 
 
 @contextmanager
@@ -546,8 +601,9 @@ class VaultTransitBackend:
             VaultTransitBackend._require_strict_profile(self)
 
     def _preflight_envelope_ciphertext(self, ciphertext: bytes) -> None:
-        if not isinstance(ciphertext, bytes):
+        if not is_bytes(ciphertext):
             raise TypeError("Ciphertext must be bytes.")
+        ciphertext = base_bytes(ciphertext)
         VaultTransitBackend._require_current_policy(self)
         if self._profile._strict_pqc:
             # Refuse a malformed or out-of-range version locally, before doing
@@ -575,6 +631,13 @@ class VaultTransitBackend:
 
             versions_for_decrypt(values)
 
+    def _decrypt_input(self, ciphertext: bytes) -> str:
+        if not is_bytes(ciphertext):
+            raise TypeError("Ciphertext must be bytes.")
+        value = base_bytes(ciphertext)
+        self._preflight_envelope_ciphertext(value)
+        return value.decode("ascii")
+
     def encrypt(self, plaintext: bytes) -> bytes:
         VaultTransitBackend._require_current_policy(self)
         value = _encrypt_input(plaintext)
@@ -584,8 +647,7 @@ class VaultTransitBackend:
 
     def decrypt(self, ciphertext: bytes) -> bytes:
         VaultTransitBackend._require_current_policy(self)
-        self._preflight_envelope_ciphertext(ciphertext)
-        value = ciphertext.decode("ascii")
+        value = self._decrypt_input(ciphertext)
         with _borrow(self._profile) as client:
             encoded = client.call(self._mount, self._key, value, False)
         return _decrypt_output(encoded)
@@ -594,18 +656,25 @@ class VaultTransitBackend:
         from ._vault_async import call
 
         VaultTransitBackend._require_current_policy(self)
-        return _encrypt_output(
-            await call(self._profile, self._mount, self._key, _encrypt_input(plaintext), True)
-        )
+        # Only the local wire codecs use the executor, never the loop-owned HTTP
+        # transport. Cancelled or failed preparation sends nothing to Vault.
+        if not is_bytes(plaintext):
+            raise TypeError("Plaintext must be bytes.")
+        value = await _scalar_codec(_encrypt_input, plaintext, self._profile.timeout)
+        VaultTransitBackend._require_current_policy(self)
+        token = await call(self._profile, self._mount, self._key, value, True)
+        return await _scalar_codec(_encrypt_output, token, self._profile.timeout)
 
     async def adecrypt(self, ciphertext: bytes) -> bytes:
         from ._vault_async import call
 
         VaultTransitBackend._require_current_policy(self)
-        self._preflight_envelope_ciphertext(ciphertext)
-        return _decrypt_output(
-            await call(self._profile, self._mount, self._key, ciphertext.decode("ascii"), False)
-        )
+        if not is_bytes(ciphertext):
+            raise TypeError("Ciphertext must be bytes.")
+        value = await _scalar_codec(self._decrypt_input, ciphertext, self._profile.timeout)
+        VaultTransitBackend._require_current_policy(self)
+        encoded = await call(self._profile, self._mount, self._key, value, False)
+        return await _scalar_codec(_decrypt_output, encoded, self._profile.timeout)
 
     def encrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
         VaultTransitBackend._require_current_policy(self)
@@ -656,8 +725,6 @@ class VaultTransitBackend:
         return result
 
     async def _amany(self, values: Sequence[bytes], encrypt: bool) -> list[bytes]:
-        from asyncio import TimeoutError, to_thread, wait_for
-
         from ._vault_async import batch_call, strict_batch_call
 
         VaultTransitBackend._require_current_policy(self)
@@ -725,10 +792,40 @@ async def aclose_vault_clients(profile: VaultProfile | None = None) -> None:
     await close(profile)
 
 
+# Small scalar codecs finish faster than an executor round trip. Above 32 KiB,
+# even local wire validation can hold the event loop for milliseconds.
+_SCALAR_OFFLOAD_BYTES = 32 * 1024
+_WireInput = TypeVar("_WireInput", bytes, str)
+_WireOutput = TypeVar("_WireOutput", bytes, str)
+
+
+async def _scalar_codec(
+    operation: Callable[[_WireInput], _WireOutput], value: _WireInput, timeout: float
+) -> _WireOutput:
+    # Admission above guarantees real bytes or JSON string data. Use the actual
+    # buffer length, never a length override supplied by a subclass.
+    actual: bytes | str = value
+    if type(actual) is str:
+        size = len(actual)
+    elif is_bytes(actual):
+        size = bytes.__len__(actual)
+    else:
+        raise BackendUnavailableError("Invalid Vault wire value.")
+    if size < _SCALAR_OFFLOAD_BYTES:
+        return operation(value)
+    try:
+        # A saturated executor must not postpone dispatch indefinitely. The
+        # operation only computes bytes; cancellation never triggers Vault I/O.
+        return await wait_for(to_thread(operation, value), timeout)
+    except TimeoutError:
+        pass
+    raise RetryableTransportError("Timed out processing a Vault value.")
+
+
 def _encrypt_input(plaintext: bytes) -> str:
-    if not isinstance(plaintext, bytes):
+    if not is_bytes(plaintext):
         raise TypeError("Plaintext must be bytes.")
-    return base64.b64encode(plaintext).decode("ascii")
+    return base64.b64encode(base_bytes(plaintext)).decode("ascii")
 
 
 def _encrypt_output(token: str) -> bytes:

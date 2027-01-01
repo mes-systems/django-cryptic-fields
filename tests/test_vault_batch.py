@@ -140,6 +140,57 @@ class VaultBatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len({item["reference"] for item in flattened}), 3)
                 self.assertEqual(flattened[2]["plaintext"], "")
 
+    async def test_byte_subclasses_use_the_actual_buffer_for_admission_and_wire(self):
+        from unittest.mock import Mock
+
+        class Misleading(bytes):
+            def __len__(self):
+                return 1
+
+            def __bytes__(self):
+                raise AssertionError("must read the underlying byte buffer")
+
+            def __radd__(self, other):
+                raise AssertionError("must serialize an exact bytes object")
+
+        for native_async in (False, True):
+            with self.subTest(native_async=native_async):
+                backend = VaultTransitBackend(PROFILE, key="key", max_batch_bytes=256)
+                self.wire.clear()
+                with self.assertRaises(BatchOperationError) as caught:
+                    await self.run_batch(
+                        backend, native_async, True, [b"ok", Misleading(b"x" * 1024)]
+                    )
+                self.assertEqual(caught.exception.indices, (1,))
+                self.assertIs(caught.exception.reason, BatchFailureReason.OPERATION_FAILED)
+                self.assertEqual(self.wire, [])
+
+                oversized_ciphertext = Misleading(b"vault:v2:" + b"YWJj" * 100)
+                with self.assertRaises(BatchOperationError) as caught:
+                    await self.run_batch(backend, native_async, False, [oversized_ciphertext])
+                self.assertEqual(caught.exception.indices, (0,))
+                self.assertIs(caught.exception.reason, BatchFailureReason.OPERATION_FAILED)
+                self.assertEqual(self.wire, [])
+
+                # Mock can claim bytes as its __class__, but has no bytes buffer.
+                with self.assertRaisesRegex(TypeError, "Every batch item must be bytes"):
+                    await self.run_batch(backend, native_async, True, [Mock(spec=bytes)])
+                self.assertEqual(self.wire, [])
+
+                self.assertEqual(
+                    await self.run_batch(backend, native_async, True, [Misleading(b"abc")]),
+                    [CIPHER],
+                )
+                self.assertEqual(
+                    await self.run_batch(backend, native_async, False, [Misleading(CIPHER)]),
+                    [b"abc"],
+                )
+                self.assertEqual(len(self.wire), 2)
+                rows = [json.loads(body)["batch_input"][0] for _, body in self.wire]
+                self.assertEqual(rows[0]["plaintext"], "YWJj")
+                self.assertEqual(rows[1]["ciphertext"], CIPHER.decode())
+                self.assertTrue(all(len(body) <= 256 for _, body in self.wire))
+
     async def test_exact_boundary_and_late_oversize_preflight_without_io(self):
         for native_async in (False, True):
             with self.subTest(native_async=native_async):

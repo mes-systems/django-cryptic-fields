@@ -354,6 +354,338 @@ class AsyncVaultTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.clients), 1)
             self.assertEqual(vault._clients.pools[profile].total, 8)
 
+    async def test_failed_sync_donation_never_releases_capacity_or_claims_clean_shutdown(self):
+        from django_cryptic_fields import vault
+
+        profile = replace(PROFILE, token="fixture", approle=None)
+        backend = VaultTransitBackend(profile, key="key")
+        sync = MagicMock()
+        sync.call.return_value = CIPHER.decode()
+        sync.close.side_effect = OSError("private handoff detail")
+        with (
+            patch.object(vault, "_clients", vault._Clients()),
+            patch.object(vault, "_MAX_CLIENTS", 1),
+            patch.object(vault, "_new_client", return_value=sync) as open_,
+        ):
+            self.assertEqual(await asyncio.to_thread(backend.encrypt, b"abc"), CIPHER)
+            with self.assertRaises(BackendUnavailableError) as failure:
+                await backend.aencrypt(b"not dispatched")
+            self.assertIsNone(failure.exception.__context__)
+            for _ in range(2):
+                with self.assertRaises(BackendUnavailableError):
+                    await aclose_vault_clients(profile)
+                with self.assertRaises(BackendUnavailableError):
+                    await asyncio.to_thread(close_vault_clients, profile)
+            with self.assertRaises(BackendUnavailableError) as exhausted:
+                await asyncio.to_thread(backend.encrypt, b"no replacement")
+            self.assertIs(type(exhausted.exception), BackendUnavailableError)
+            open_.assert_called_once()
+            sync.close.assert_called_once()
+            self.assertFalse(self.clients)
+
+    async def test_executor_cancelling_a_queued_opening_donor_cannot_claim_clean_shutdown(self):
+        from django_cryptic_fields import _vault_async, vault
+
+        profile = replace(PROFILE, token="fixture", approle=None)
+        backend = VaultTransitBackend(profile, key="key")
+        sync = MagicMock()
+        sync.call.return_value = CIPHER.decode()
+        loop = asyncio.get_running_loop()
+        queued = asyncio.Event()
+        entered, let_finish = asyncio.Event(), Event()
+        worker = ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(worker)
+        original_call = _vault_async.call
+        submit = _vault_async.LoopClient.submit_retirement
+
+        def occupy():
+            loop.call_soon_threadsafe(entered.set)
+            assert let_finish.wait(LIMIT)
+
+        async def hold_executor_before_borrow(*args):
+            # Park only after any public scalar input preparation, so this
+            # test exercises transport ownership, not preprocessing.
+            loop.run_in_executor(None, occupy)
+            await asyncio.wait_for(entered.wait(), LIMIT)
+            return await original_call(*args)
+
+        def observe_submission(client, *args, **kwargs):
+            result = submit(client, *args, **kwargs)
+            queued.set()
+            return result
+
+        with (
+            patch.object(vault, "_clients", vault._Clients()),
+            patch.object(vault, "_MAX_CLIENTS", 1),
+            patch.object(vault, "_new_client", return_value=sync) as open_,
+            patch.object(_vault_async, "call", side_effect=hold_executor_before_borrow),
+            patch.object(_vault_async.LoopClient, "submit_retirement", observe_submission),
+        ):
+            self.assertEqual(backend.encrypt(b"warm"), CIPHER)
+            pending = asyncio.create_task(backend.aencrypt(b"never dispatched"))
+            try:
+                await asyncio.wait_for(queued.wait(), LIMIT)
+                worker.shutdown(wait=False, cancel_futures=True)
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(pending, LIMIT)
+                for _ in range(2):
+                    with self.assertRaises(BackendUnavailableError) as failed:
+                        await aclose_vault_clients(profile)
+                    self.assertIs(type(failed.exception), BackendUnavailableError)
+                    self.assertIsNone(failed.exception.__context__)
+                    with self.assertRaises(BackendUnavailableError):
+                        close_vault_clients(profile)
+                with self.assertRaises(BackendUnavailableError):
+                    backend.encrypt(b"no replacement")
+                open_.assert_called_once()
+                self.assertFalse(self.clients)
+            finally:
+                let_finish.set()
+                await asyncio.gather(pending, return_exceptions=True)
+            sync.close.assert_not_called()
+
+    async def test_abandoned_loop_fences_a_queued_donor_before_its_late_worker_can_close(self):
+        from concurrent.futures import Future
+
+        from django_cryptic_fields import _vault_async, vault
+
+        profile = replace(PROFILE, token="fixture", approle=None)
+        backend = VaultTransitBackend(profile, key="key")
+        sync = MagicMock()
+        sync.call.return_value = CIPHER.decode()
+        let_run, queued, attempted = Event(), Event(), Event()
+        cancel = Future()
+        original_call = _vault_async.call
+        submit = _vault_async.LoopClient.submit_retirement
+
+        async def hold_executor_before_borrow(*args):
+            loop = asyncio.get_running_loop()
+            entered = asyncio.Event()
+
+            def occupy():
+                loop.call_soon_threadsafe(entered.set)
+                assert let_run.wait(LIMIT)
+
+            loop.run_in_executor(None, occupy)
+            await asyncio.wait_for(entered.wait(), LIMIT)
+            return await original_call(*args)
+
+        def observe_submission(client, *args, **kwargs):
+            result = submit(client, *args, **kwargs)
+            queued.set()
+            return result
+
+        retire = _vault_async.LoopClient._retire_sync
+
+        def observe_worker(client, *args, **kwargs):
+            attempted.set()
+            return retire(client, *args, **kwargs)
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as donor_worker,
+            patch.object(vault, "_clients", vault._Clients()),
+            patch.object(vault, "_MAX_CLIENTS", 1),
+            patch.object(vault, "_new_client", return_value=sync) as open_,
+            patch.object(_vault_async, "call", side_effect=hold_executor_before_borrow),
+            patch.object(_vault_async.LoopClient, "submit_retirement", observe_submission),
+            patch.object(_vault_async.LoopClient, "_retire_sync", observe_worker),
+        ):
+            self.assertEqual(await asyncio.to_thread(backend.encrypt, b"warm"), CIPHER)
+
+            def leave_loop_without_drain():
+                loop = asyncio.new_event_loop()
+                loop.set_default_executor(donor_worker)
+                caller = loop.create_task(backend.aencrypt(b"never dispatched"))
+                cancel.set_result(lambda: loop.call_soon_threadsafe(caller.cancel))
+                try:
+                    with self.assertRaises(asyncio.CancelledError):
+                        loop.run_until_complete(caller)
+                finally:
+                    loop.close()
+
+            old = asyncio.create_task(asyncio.to_thread(leave_loop_without_drain))
+            try:
+                self.assertTrue(await asyncio.to_thread(queued.wait, LIMIT))
+                cancel.result(timeout=LIMIT)()
+                await asyncio.wait_for(old, LIMIT)
+                with self.assertRaises(BackendUnavailableError):
+                    await asyncio.to_thread(close_vault_clients, profile)
+            finally:
+                let_run.set()
+                await asyncio.to_thread(donor_worker.shutdown, True)
+            # The queued job did start after loop shutdown. Its revoked ticket
+            # must refuse dispatch. No close or replacement after quarantine.
+            self.assertTrue(attempted.is_set())
+            sync.close.assert_not_called()
+            self.assertFalse(self.clients)
+            with self.assertRaises(BackendUnavailableError):
+                await aclose_vault_clients(profile)
+            with self.assertRaises(BackendUnavailableError):
+                await asyncio.to_thread(backend.encrypt, b"still quarantined")
+            open_.assert_called_once()
+
+    async def test_cancelled_handoff_keeps_failed_donor_charged_but_not_its_healthy_neighbor(self):
+        from django_cryptic_fields import vault
+        from django_cryptic_fields._vault_async_http import VaultAsyncHTTP
+
+        profile = replace(PROFILE, token="fixture", approle=None)
+        backend = VaultTransitBackend(profile, key="key")
+        sync = MagicMock()
+        sync.call.return_value = CIPHER.decode()
+        entered, let_finish = asyncio.Event(), asyncio.Event()
+        disposing, let_fail = Event(), Event()
+
+        async def hold(*_args):
+            entered.set()
+            await let_finish.wait()
+            return CIPHER.decode()
+
+        def fail_close():
+            disposing.set()
+            assert let_fail.wait(LIMIT)
+            raise OSError("private handoff detail")
+
+        sync.close.side_effect = fail_close
+        with (
+            patch.object(vault, "_clients", vault._Clients()),
+            patch.object(vault, "_MAX_CLIENTS", 2),
+            patch.object(vault, "_new_client", return_value=sync) as open_,
+            patch.object(VaultAsyncHTTP, "call", hold),
+        ):
+            self.assertEqual(await asyncio.to_thread(backend.encrypt, b"one"), CIPHER)
+            first = asyncio.create_task(backend.aencrypt(b"two"))
+            await asyncio.wait_for(entered.wait(), LIMIT)
+            second = asyncio.create_task(backend.aencrypt(b"never dispatched"))
+            try:
+                self.assertTrue(await asyncio.to_thread(disposing.wait, LIMIT))
+                second.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await second
+                with self.assertRaises(RetryableTransportError):
+                    await asyncio.to_thread(backend.encrypt, b"busy")
+            finally:
+                let_fail.set()
+                let_finish.set()
+            self.assertEqual(await first, CIPHER)
+            with self.assertRaises(BackendUnavailableError) as failed:
+                await aclose_vault_clients(profile)
+            self.assertIs(type(failed.exception), BackendUnavailableError)
+            self.assertTrue(self.clients[0].is_closed)
+            # One uncertain donor consumes one slot, not the entire profile.
+            self.assertEqual(await asyncio.to_thread(backend.encrypt, b"healthy"), CIPHER)
+            self.assertEqual(open_.call_count, 2)
+            sync.close.assert_called_once()
+
+    async def test_cancelled_opening_does_not_spend_a_second_unfinished_donation(self):
+        from django_cryptic_fields import vault
+
+        profile = replace(PROFILE, token="fixture", approle=None)
+        backend = VaultTransitBackend(profile, key="key")
+        sync_started = Barrier(3, timeout=LIMIT)
+        calls_done, closes_done = Event(), Event()
+        started = [Event(), Event()]
+        sessions = [MagicMock(), MagicMock()]
+
+        def sync_call(*_args):
+            sync_started.wait()
+            assert calls_done.wait(LIMIT)
+            return CIPHER.decode()
+
+        def retirement(entered):
+            entered.set()
+            assert closes_done.wait(LIMIT)
+
+        for session, entered in zip(sessions, started):
+            session.call.side_effect = sync_call
+            session.close.side_effect = lambda event=entered: retirement(event)
+        with (
+            patch.object(vault, "_clients", vault._Clients()),
+            patch.object(vault, "_MAX_CLIENTS", 2),
+            patch.object(vault, "_new_client", side_effect=sessions) as open_,
+        ):
+            warm = asyncio.gather(*(asyncio.to_thread(backend.encrypt, b"warm") for _ in sessions))
+            try:
+                await asyncio.to_thread(sync_started.wait)
+            finally:
+                calls_done.set()
+            await warm
+            a = asyncio.create_task(backend.aencrypt(b"first"))
+            b = asyncio.create_task(backend.aencrypt(b"second"))
+            try:
+                for entered in started:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, LIMIT))
+                a.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await a
+                with self.assertRaises(RetryableTransportError):
+                    await asyncio.to_thread(backend.encrypt, b"both original wires still open")
+                self.assertEqual(open_.call_count, 2)
+            finally:
+                closes_done.set()
+                await asyncio.gather(a, b, return_exceptions=True)
+            self.assertEqual(await b, CIPHER)
+            await aclose_vault_clients(profile)
+            for session in sessions:
+                session.close.assert_called_once()
+
+    async def test_closed_loop_cannot_release_an_unfinished_donor_owned_by_a_worker(self):
+        from concurrent.futures import Future
+
+        from django_cryptic_fields import vault
+
+        profile = replace(PROFILE, token="fixture", approle=None)
+        backend = VaultTransitBackend(profile, key="key")
+        sync = MagicMock()
+        sync.call.return_value = CIPHER.decode()
+        disposing, let_fail = Event(), Event()
+        cancel = Future()
+
+        def retirement():
+            disposing.set()
+            assert let_fail.wait(LIMIT)
+            raise OSError("private handoff detail")
+
+        sync.close.side_effect = retirement
+        with (
+            ThreadPoolExecutor(max_workers=1) as donor_worker,
+            patch.object(vault, "_clients", vault._Clients()),
+            patch.object(vault, "_MAX_CLIENTS", 1),
+            patch.object(vault, "_new_client", return_value=sync) as open_,
+        ):
+            self.assertEqual(await asyncio.to_thread(backend.encrypt, b"warm"), CIPHER)
+
+            def leave_loop_without_drain():
+                loop = asyncio.new_event_loop()
+                loop.set_default_executor(donor_worker)
+                caller = loop.create_task(backend.aencrypt(b"never dispatched"))
+                cancel.set_result(lambda: loop.call_soon_threadsafe(caller.cancel))
+                try:
+                    with self.assertRaises(asyncio.CancelledError):
+                        loop.run_until_complete(caller)
+                finally:
+                    loop.close()
+
+            old = asyncio.create_task(asyncio.to_thread(leave_loop_without_drain))
+            try:
+                self.assertTrue(await asyncio.to_thread(disposing.wait, LIMIT))
+                cancel.result(timeout=LIMIT)()
+                await asyncio.wait_for(old, LIMIT)
+                with self.assertRaises(RetryableTransportError):
+                    await asyncio.to_thread(backend.encrypt, b"old close still owns the slot")
+            finally:
+                let_fail.set()
+                await asyncio.to_thread(donor_worker.shutdown, True)
+            # Even after abandoning the old loop, the independent sync worker
+            # published its actual outcome. No new transport was admitted.
+            with self.assertRaises(BackendUnavailableError) as failed:
+                await asyncio.to_thread(close_vault_clients, profile)
+            self.assertIs(type(failed.exception), BackendUnavailableError)
+            with self.assertRaises(BackendUnavailableError):
+                await aclose_vault_clients(profile)
+            open_.assert_called_once()
+            sync.close.assert_called_once()
+            self.assertFalse(self.clients)
+
     async def test_sync_reclaims_only_idle_owner_loop_client_not_a_request_in_flight(self):
         from django_cryptic_fields import _vault_async, vault
 
@@ -420,6 +752,7 @@ class AsyncVaultTests(unittest.IsolatedAsyncioTestCase):
                 owner.state, owner.pool, owner.profile, owner.loop = state, pool, PROFILE, old
                 owner.generation = pool.generation
                 owner.active = 2
+                owner.retirements = set()
                 owner.closing = None
                 owner.eviction_requested = owner.disposal_failed = False
                 owner.drained = asyncio.Event()

@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from enum import Enum
-from typing import TypeAlias
+from typing import TypeAlias, TypeGuard
 
 
 class CrypticFieldsError(Exception):
@@ -35,6 +35,10 @@ class BatchFailureReason(str, Enum):
     INVALID_RESULT = "invalid_result"
 
 
+def _is_batch_failure_reason(value: object) -> TypeGuard[BatchFailureReason]:
+    return any(value is member for member in BatchFailureReason)
+
+
 _BatchErrorFields: TypeAlias = tuple[tuple[int, ...], BatchFailureReason]
 
 
@@ -57,7 +61,7 @@ class BatchOperationError(CrypticFieldsError):
             raise TypeError("Batch failure indices must be a tuple.")
         if any(type(index) is not int or index < 0 for index in indices):
             raise ValueError("Batch failure indices must be nonnegative integers.")
-        if not isinstance(reason, BatchFailureReason):
+        if not _is_batch_failure_reason(reason):
             raise TypeError("Unknown batch failure category.")
         self.indices = tuple(sorted(set(indices)))
         self.reason = reason

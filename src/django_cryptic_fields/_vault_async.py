@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, TypeVar
 
@@ -41,18 +41,7 @@ async def _locked(state: vault._Clients) -> AsyncGenerator[None, None]:
         state.lock.release()
 
 
-def _retire_sync(displaced: VaultHTTP) -> None:
-    try:
-        displaced.close()
-        return
-    except (OSError, ValueError):
-        pass
-    raise BackendUnavailableError("Could not retire the idle Vault transport.")
-
-
-def _open(profile: vault.VaultProfile, displaced: VaultHTTP | None = None) -> VaultAsyncHTTP:
-    if displaced is not None:
-        _retire_sync(displaced)
+def _open(profile: vault.VaultProfile) -> VaultAsyncHTTP:
     try:
         from ._vault_async_http import VaultAsyncHTTP
     except ModuleNotFoundError as exc:
@@ -64,6 +53,14 @@ def _open(profile: vault.VaultProfile, displaced: VaultHTTP | None = None) -> Va
     except (OSError, ValueError):
         pass
     raise BackendUnavailableError("Could not initialize the Vault HTTP transport.")
+
+
+class _Donation:
+    """Short-lived slot ticket; all transitions own the pool metadata lock."""
+
+    def __init__(self, *, opening: bool) -> None:
+        self.opening = opening
+        self.started = False
 
 
 class LoopClient:
@@ -82,9 +79,89 @@ class LoopClient:
         self.disposal_failed = False
         self.drained = asyncio.Event()
         self.drained.set()
-        self.opening = self.loop.create_task(asyncio.to_thread(_open, profile, displaced))
+        self.retirements: set[_Donation] = set()
+        self.opening: asyncio.Future[VaultAsyncHTTP]
+        if displaced is None:
+            self.opening = self.loop.create_task(asyncio.to_thread(_open, profile))
+        else:
+            self.opening = self.submit_retirement(
+                displaced, self._open_after_retirement, opening=True
+            )
         self.auth: asyncio.Task[str] | None = None
         self.closing: asyncio.Task[None] | None = None
+
+    @property
+    def slots(self) -> int:
+        # Count admitted work OR physical transports, whichever costs more.
+        # The opening donation owns the future loop transport's *same* slot.
+        # Other donors add real sync transports until each close has finished,
+        # even if a different caller cancels or completes in the meantime.
+        return max(self.active, 1 + sum(not donor.opening for donor in self.retirements))
+
+    def _retire_sync(self, displaced: VaultHTTP, donor: _Donation) -> None:
+        with self.state.lock:
+            if donor not in self.retirements:
+                # The queued work was fenced before dispatch.
+                raise BackendUnavailableError("Vault transport retirement was abandoned.")
+            donor.started = True
+        if not vault._dispose(
+            self.state, self.profile, self.pool, displaced, recipient=self, donor=donor
+        ):
+            raise BackendUnavailableError("Could not close the Vault HTTP transport.")
+
+    def _open_after_retirement(self, displaced: VaultHTTP, donor: _Donation) -> VaultAsyncHTTP:
+        self._retire_sync(displaced, donor)
+        if self.loop.is_closed():
+            raise BackendUnavailableError("The Vault transport owner loop has closed.")
+        return _open(self.profile)
+
+    def abandon_queued_donors(self) -> None:
+        # Metadata lock held. A dead loop cannot observe cancellation callbacks.
+        # A queued donor may never run: fence and quarantine it instead of
+        # forgetting an unretired sync resource. Started work is irrevocable
+        # and remains charged until its worker records the real outcome.
+        for donor in tuple(self.retirements):
+            self._abandon_queued_donor(donor)
+
+    def _abandon_queued_donor(self, donor: _Donation) -> None:
+        if not donor.started:
+            vault._record_disposal(
+                self.state, self.profile, self.pool, closed=False, recipient=self, donor=donor
+            )
+
+    def _cancelled_donor(self, donor: _Donation) -> None:
+        if self.loop.is_closed():
+            return  # the stale-owner reap will disposition all queued tickets
+        if not self.state.lock.acquire(blocking=False):
+            self.loop.call_later(0.001, self._cancelled_donor, donor)
+            return
+        try:
+            self._abandon_queued_donor(donor)
+        finally:
+            self.state.lock.release()
+
+    def submit_retirement(
+        self,
+        displaced: VaultHTTP,
+        operation: Callable[[VaultHTTP, _Donation], T],
+        *,
+        opening: bool = False,
+    ) -> asyncio.Future[T]:
+        # Under the registry lock. The ticket, not the asyncio Future, owns
+        # the donor: cancelling queued executor work can prevent dispatch.
+        donor = _Donation(opening=opening)
+        self.retirements.add(donor)
+        try:
+            pending = self.loop.run_in_executor(None, operation, displaced, donor)
+        except RuntimeError:
+            self.retirements.remove(donor)
+            self.pool.idle.append(displaced)
+        else:
+            pending.add_done_callback(
+                lambda task: self._cancelled_donor(donor) if task.cancelled() else None
+            )
+            return pending
+        raise BackendUnavailableError("Could not schedule Vault transport retirement.")
 
     def schedule_close(self, *, only_if_idle: bool = False) -> bool:
         # Called from any thread while holding the registry lock; close on the owner loop.
@@ -124,6 +201,8 @@ class LoopClient:
         if self.auth is not None:
             await asyncio.gather(self.auth, return_exceptions=True)
         await asyncio.gather(self.opening, return_exceptions=True)
+        async with _locked(self.state):
+            self.abandon_queued_donors()
         if not self.opening.cancelled() and self.opening.exception() is None:
             try:
                 await self.opening.result().aclose()
@@ -141,7 +220,7 @@ class LoopClient:
             async with _locked(self.state):
                 if self._owns_slot():
                     del self.pool.async_clients[self.loop]
-                    self.pool.total -= 1
+                    self.pool.total -= self.slots - len(self.retirements)
                     if self.pool.total == 0:
                         del self.state.pools[self.profile]
 
@@ -229,6 +308,10 @@ class LoopClient:
             transport = await _bounded(
                 self.opening, self.profile.timeout, "Timed out waiting for the Vault transport."
             )
+        except asyncio.CancelledError:
+            if self.opening.cancelled():
+                self.start_close()
+            raise
         except Exception:
             self.start_close()
             raise
@@ -265,9 +348,9 @@ class LoopClient:
         try:
             if not self._owns_slot():
                 return
-            if self.active > 1:
-                self.pool.total -= 1
+            before = self.slots
             self.active -= 1
+            self.pool.total += self.slots - before
             if self.active == 0:
                 self.drained.set()
         finally:
@@ -279,7 +362,7 @@ async def _borrow(profile: vault.VaultProfile) -> AsyncGenerator[LoopClient, Non
     vault.VaultProfile._require_current_policy(profile)
     state = vault._clients
     loop = asyncio.get_running_loop()
-    handoff: asyncio.Task[None] | None = None
+    handoff: asyncio.Future[None] | None = None
     async with _locked(state):
         pool = vault._get_pool(state, profile)
         client = pool.async_clients.get(loop)
@@ -288,20 +371,19 @@ async def _borrow(profile: vault.VaultProfile) -> AsyncGenerator[LoopClient, Non
         # Retain at most one idle keep-alive per loop. An exclusively borrowed
         # idle sync session may donate its slot, but no replacement may send
         # traffic until that session's close completes (including cancellation).
-        if client is None or client.active:
-            displaced = None
+        before = client.slots if client is not None else 0
+        displaced = None
+        if client is None or client.active >= before:
             if pool.total >= vault._MAX_CLIENTS:
                 if not pool.idle:
-                    vault._ask_idle_owner_to_retire(pool)
-                    raise RetryableTransportError("Vault Transit client pool is busy.")
+                    vault._pool_full(pool)
                 displaced = pool.idle.pop()
-            else:
-                pool.total += 1
             if client is None:
                 client = pool.async_clients[loop] = LoopClient(state, pool, profile, displaced)
             elif displaced is not None:
-                handoff = loop.create_task(asyncio.to_thread(_retire_sync, displaced))
+                handoff = client.submit_retirement(displaced, client._retire_sync)
         client.active += 1
+        pool.total += client.slots - before - int(displaced is not None)
         client.drained.clear()
     try:
         if handoff is not None:
@@ -314,7 +396,7 @@ async def _borrow(profile: vault.VaultProfile) -> AsyncGenerator[LoopClient, Non
             client.release()
         else:
             # Stay charged if the waiting coroutine is cancelled mid-close.
-            def retired(task: asyncio.Task[None]) -> None:
+            def retired(task: asyncio.Future[None]) -> None:
                 if not task.cancelled():
                     task.exception()
                 client.release()
@@ -367,11 +449,8 @@ async def close(profile: vault.VaultProfile | None) -> None:
     state = vault._clients
     loop = asyncio.get_running_loop()
     async with _locked(state):
-        clients = [
-            pool.async_clients[loop]
-            for name, pool in state.pools.items()
-            if (profile is None or profile == name) and loop in pool.async_clients
-        ]
+        pools = [pool for name, pool in state.pools.items() if profile is None or profile == name]
+        clients = [pool.async_clients[loop] for pool in pools if loop in pool.async_clients]
         tasks = [(client.start_close(), client.profile.timeout) for client in clients]
     if tasks:
         # Owner is retained until actual construction, draining and disposal finish.
@@ -382,5 +461,8 @@ async def close(profile: vault.VaultProfile | None) -> None:
                 for task, timeout in tasks
             )
         )
-        if any(client.disposal_failed for client in clients):
+    async with _locked(state):
+        if any(client.disposal_failed for client in clients) or any(
+            pool.failed_sync_closes for pool in pools
+        ):
             raise BackendUnavailableError("Could not close the Vault HTTP transport.")

@@ -8,6 +8,7 @@ from cryptography.fernet import Fernet
 
 from django_cryptic_fields import (
     BackendRegistry,
+    BackendUnavailableError,
     ConfigurationError,
     FernetBackend,
     InvalidCiphertextError,
@@ -70,6 +71,43 @@ class AsyncBackendRegistryTests(unittest.IsolatedAsyncioTestCase):
                         ),
                         value,
                     )
+
+    async def test_scalar_results_must_be_real_bytes_in_all_dispatch_modes(self):
+        class Payload(bytes):
+            pass
+
+        class SyncProvider:
+            def __init__(self, value):
+                self.value = value
+
+            def encrypt(self, plaintext):
+                return self.value
+
+            def decrypt(self, ciphertext):
+                return self.value
+
+        class NativeProvider(SyncProvider):
+            async def aencrypt(self, plaintext):
+                return self.value
+
+            async def adecrypt(self, ciphertext):
+                return self.value
+
+        for provider in [SyncProvider, NativeProvider]:
+            for invalid in [bytearray(b"private-sample"), None]:
+                with self.subTest(provider=provider.__name__, invalid=type(invalid)):
+                    backend = provider(invalid)
+                    registry = BackendRegistry({"v": backend}, default="v")
+                    for call in (registry.encrypt, registry.decrypt):
+                        with self.assertRaises(BackendUnavailableError) as failed:
+                            call(b"sample")
+                        self.assertNotIn("private-sample", str(failed.exception))
+                    for async_call in (registry.aencrypt, registry.adecrypt):
+                        with self.assertRaises(BackendUnavailableError):
+                            await async_call(b"sample")
+                    backend.value = Payload(b"valid")
+                    self.assertIs(registry.encrypt(b"sample"), backend.value)
+                    self.assertIs(await registry.adecrypt(b"sample"), backend.value)
 
     async def test_native_errors_are_not_retried_on_sync_or_another_backend(self):
         good = SyncOnly()

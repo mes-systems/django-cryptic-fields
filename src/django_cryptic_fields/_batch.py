@@ -2,13 +2,16 @@
 
 from asyncio import sleep, to_thread
 from collections.abc import Awaitable, Callable, Sequence
+from typing import TypeGuard
 
+from ._bytes import is_bytes
 from .errors import (
     BackendUnavailableError,
     BatchFailureReason,
     BatchOperationError,
     InvalidCiphertextError,
     RetryableTransportError,
+    _is_batch_failure_reason,
 )
 
 _Values = tuple[bytes, ...]
@@ -26,7 +29,7 @@ def batch_values(values: Sequence[bytes]) -> _Values:
 
 
 def _validate_item(index: int, value: object) -> None:
-    if not isinstance(value, bytes):
+    if not is_bytes(value):
         raise TypeError(f"Batch item at index {index} must be bytes.")
 
 
@@ -47,7 +50,7 @@ def _error(
     exc: Exception, affected: range | tuple[int, ...], *, native: bool
 ) -> BatchOperationError:
     # Copy only our bounded diagnostics, never the foreign exception or its chain.
-    if native and isinstance(exc, BatchOperationError):
+    if native and issubclass(type(exc), BatchOperationError):
         # Subclasses may attach provider messages or override attribute access.
         # Admit only the original exception's validated public fields below.
         try:
@@ -58,15 +61,15 @@ def _error(
         if (
             type(indices) is tuple
             and all(type(index) is int and index in affected for index in indices)
-            and isinstance(reason, BatchFailureReason)
+            and _is_batch_failure_reason(reason)
         ):
             return BatchOperationError(indices, reason=reason)
         reason = BatchFailureReason.INVALID_RESULT
-    elif isinstance(exc, InvalidCiphertextError):
+    elif issubclass(type(exc), InvalidCiphertextError):
         reason = BatchFailureReason.INVALID_CIPHERTEXT
-    elif isinstance(exc, RetryableTransportError):
+    elif issubclass(type(exc), RetryableTransportError):
         reason = BatchFailureReason.RETRYABLE_TRANSPORT
-    elif isinstance(exc, BackendUnavailableError):
+    elif issubclass(type(exc), BackendUnavailableError):
         reason = BatchFailureReason.BACKEND_UNAVAILABLE
     else:
         reason = BatchFailureReason.OPERATION_FAILED
@@ -75,8 +78,12 @@ def _error(
     return BatchOperationError(() if native else tuple(affected), reason=reason)
 
 
+def _is_list(value: object) -> TypeGuard[list[object]]:
+    return issubclass(type(value), list)
+
+
 def _complete(result: object, size: int) -> list[bytes]:
-    if not isinstance(result, list) or list.__len__(result) != size:
+    if not _is_list(result) or list.__len__(result) != size:
         raise BatchOperationError(tuple(range(size)), reason=BatchFailureReason.INVALID_RESULT)
     if type(result) is not list:
         # list[bytes] permits subclasses. Read their underlying list contents
@@ -85,7 +92,7 @@ def _complete(result: object, size: int) -> list[bytes]:
     values: list[bytes] = []
     failed: list[int] = []
     for index, value in enumerate(result):
-        if isinstance(value, bytes):
+        if is_bytes(value):
             values.append(value)
         else:
             failed.append(index)
@@ -101,7 +108,7 @@ def snapshot_batch(operation: _SyncBatch, values: Sequence[bytes]) -> list[bytes
 
 
 def _item(value: object, index: int) -> bytes:
-    if not isinstance(value, bytes):
+    if not is_bytes(value):
         raise BatchOperationError((index,), reason=BatchFailureReason.INVALID_RESULT)
     return value
 

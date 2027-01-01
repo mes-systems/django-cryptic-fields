@@ -6,14 +6,10 @@ sets DCF_TEST_PQC_TLS=1 and treats skips as failures.
 """
 
 import asyncio
-import json
 import os
 import ssl
 import tempfile
-import threading
 import unittest
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import patch
@@ -138,8 +134,8 @@ class FallbackPolicyTests(SettingsTests):
 
     def test_no_tls_exception_accepts_only_exact_loopback_origins(self):
         # Profile construction is the contract under test; do not make a network
-        # request to any of these inputs. The transport witness below uses only
-        # an ephemeral listener bound to the local machine.
+        # request to any of these inputs. The transport suite covers an actual
+        # ephemeral listener bound to the local machine.
         approved = ("http://127.0.0.1", "http://127.0.0.1:8200", "http://[::1]:8200")
         for origin in approved:
             with self.subTest(origin=origin), _policy(InsecureFallbacks.NO_TLS_VAULT):
@@ -310,153 +306,6 @@ class FallbackTLSContract(SettingsTests):
                 with self.assertRaises(BackendUnavailableError):
                     _write(_backend(origin, self.ca), native_async)
                 self.assertEqual([row[1] for row in seen], [_LOGIN, _METADATA])
-
-
-@contextmanager
-def _plain_peer(*, metadata="aes256-gcm96", redirect=None):
-    from test_pqc_contract import _ENCRYPT, _LOGIN, _METADATA, _NATIVE, _TOKEN
-
-    seen = []
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, format, *args):
-            pass
-
-        def dispatch(self):
-            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-            payload = json.loads(raw) if raw else {}
-            seen.append((self.command, self.path, payload.get("key_version")))
-            if redirect is not None and self.path == _LOGIN:
-                self.send_response(307)
-                self.send_header("Location", redirect + _LOGIN)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            status, response = 403, {}
-            if self.path == _LOGIN and payload.get("role_id") == "test-role":
-                if payload.get("secret_id") == "test-secret":
-                    status, response = (
-                        200,
-                        {"auth": {"client_token": _TOKEN, "lease_duration": 120}},
-                    )
-            elif self.headers.get("X-Vault-Token") == _TOKEN:
-                if self.path == _METADATA and self.command == "GET":
-                    status, response = (
-                        200,
-                        {
-                            "data": {
-                                "type": metadata,
-                                "latest_version_type": metadata,
-                                "latest_version": 2,
-                                "name": "invoices",
-                                "derived": False,
-                                "keys": {"1": 1720960000, "2": 1720960001},
-                            }
-                        },
-                    )
-                elif (
-                    self.path == _ENCRYPT
-                    and self.command == "POST"
-                    and payload.get("plaintext") == "cHJvb2Y="
-                ):
-                    status, response = 200, {"data": {"ciphertext": _NATIVE, "key_version": 2}}
-            body = json.dumps(response).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        do_POST = do_GET = dispatch
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        worker = threading.Thread(
-            target=lambda: server.serve_forever(poll_interval=0.05), daemon=True
-        )
-        worker.start()
-        try:
-            yield f"http://127.0.0.1:{server.server_port}", seen
-        finally:
-            server.shutdown()
-            worker.join(timeout=5)
-            if worker.is_alive():
-                raise RuntimeError("HTTP test peer did not exit")
-
-
-@unittest.skipUnless(os.environ.get("DCF_TEST_PQC_TLS") == "1", "dedicated Vault transport lane")
-class PlainVaultFallbackContract(SettingsTests):
-    def test_plain_loopback_still_verifies_vault_key_and_ignores_proxy_environment(self):
-        from test_pqc_contract import _ENCRYPT, _LOGIN, _METADATA, _NATIVE, _backend, _write
-
-        with (
-            _plain_peer() as (proxy, proxy_seen),
-            patch.dict(
-                os.environ,
-                {
-                    name: proxy
-                    for name in (
-                        "HTTP_PROXY",
-                        "HTTPS_PROXY",
-                        "ALL_PROXY",
-                        "http_proxy",
-                        "https_proxy",
-                        "all_proxy",
-                    )
-                }
-                | {"NO_PROXY": "", "no_proxy": ""},
-            ),
-        ):
-            for native_async in (False, True):
-                with (
-                    self.subTest(native_async=native_async),
-                    _policy(InsecureFallbacks.NO_TLS_VAULT),
-                    _plain_peer() as (origin, seen),
-                ):
-                    # A previously authenticated pool cannot outlive revocation.
-                    accepted = [InsecureFallbacks.NO_TLS_VAULT]
-                    with override_settings(DCF_ACCEPTED_INSECURE_FALLBACKS=accepted):
-                        backend = _backend(origin, None)
-                        self.assertEqual(_write(backend, native_async), _NATIVE.encode())
-                        self.assertEqual(
-                            seen,
-                            [
-                                ("POST", _LOGIN, None),
-                                ("GET", _METADATA, None),
-                                ("POST", _ENCRYPT, 2),
-                            ],
-                        )
-                        accepted.clear()  # In-place removal must not edit the profile snapshot.
-                        with self.assertRaises(ConfigurationError):
-                            _write(backend, native_async)
-                    with (
-                        _policy(InsecureFallbacks.NO_TLS_VAULT, strict=False),
-                        self.assertRaises(ConfigurationError),
-                    ):
-                        _write(backend, native_async)
-                    self.assertEqual(len(seen), 3)
-                with (
-                    _policy(InsecureFallbacks.NO_TLS_VAULT),
-                    _plain_peer(metadata="aes128-gcm96") as (origin, seen),
-                ):
-                    with self.assertRaises(BackendUnavailableError):
-                        _write(_backend(origin, None), native_async)
-                    self.assertEqual([row[1] for row in seen], [_LOGIN, _METADATA])
-            self.assertEqual(proxy_seen, [])
-
-    def test_plain_loopback_exception_does_not_authorize_redirects(self):
-        from test_pqc_contract import _LOGIN, _backend, _write
-
-        for native_async in (False, True):
-            with (
-                self.subTest(native_async=native_async),
-                _policy(InsecureFallbacks.NO_TLS_VAULT),
-                _plain_peer() as (target, target_seen),
-                _plain_peer(redirect=target) as (origin, seen),
-            ):
-                with self.assertRaises(BackendUnavailableError):
-                    _write(_backend(origin, None), native_async)
-                self.assertEqual([row[1] for row in seen], [_LOGIN])
-                self.assertEqual(target_seen, [])
 
 
 @unittest.skipUnless(os.environ.get("DCF_TEST_VAULT_BINARY"), "requires pinned local Vault binary")

@@ -7,6 +7,7 @@ from itertools import islice
 from types import MappingProxyType
 from typing import Protocol
 
+from ._bytes import base_bytes, is_bytes
 from ._envelope_codec import (
     EnvelopeSuite,
     RouteIdentity,
@@ -29,12 +30,6 @@ from .errors import (
 from .fernet import FernetBackend
 
 _MIB = 1024 * 1024
-
-
-def _base_bytes(value: bytes) -> bytes:
-    # Call only after admission. Bypass subclass callbacks and do not copy
-    # an exact bytes object just to satisfy the private framing codec.
-    return value if type(value) is bytes else bytes.__getitem__(value, slice(None))
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,7 +243,7 @@ class EnvelopeBackend:
 
     def _encode(self, binding: _Binding, value: bytes) -> bytes:
         return encode_inner(
-            _base_bytes(value),
+            base_bytes(value),
             binding.route,
             policy_id=self._policy_id,
             purpose=self._purpose,
@@ -256,7 +251,7 @@ class EnvelopeBackend:
         )
 
     def _prepare(self, value: bytes, *, encrypt: bool, batch: bool = False) -> _Item:
-        if not issubclass(type(value), bytes):
+        if not is_bytes(value):
             raise TypeError("DCF envelope input must be bytes.")
         if encrypt:
             binding = self._bindings[self._keyring.active_alias]
@@ -266,7 +261,7 @@ class EnvelopeBackend:
         if bytes.__len__(value) > self._limits.max_token_bytes:
             raise InvalidCiphertextError("Invalid DCF envelope.")
         route, body = split_envelope(
-            _base_bytes(value), max_token_bytes=self._limits.max_token_bytes
+            base_bytes(value), max_token_bytes=self._limits.max_token_bytes
         )
         binding = self._bindings[self._keyring.resolve(route)]
         if binding.ciphertext_size is not None:
@@ -354,7 +349,7 @@ class EnvelopeBackend:
         for index, value in enumerate(islice(values, self._limits.max_batch_items + 1)):
             if index >= self._limits.max_batch_items:
                 raise _budget_error()
-            if not issubclass(type(value), bytes):
+            if not is_bytes(value):
                 raise TypeError(f"DCF batch item at index {index} must be bytes.")
             size = bytes.__len__(value)
             if encrypt and size > self._limits.max_plaintext_bytes:

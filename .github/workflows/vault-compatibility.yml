@@ -65,6 +65,8 @@ jobs:
           sys.path.insert(0, sys.argv[1])
           suites = (
               "test_vault_http.TransitHTTPTests",
+              "test_vault_response_contract.VaultResponseContractTests",
+              "test_vault_scalar_async.VaultScalarAsyncTests",
               "test_vault.PoolTests",
               "test_vault_async",
               "test_vault_batch",
@@ -72,10 +74,15 @@ jobs:
               "test_vault_approle.AppRoleHTTPTests",
           )
           runner = unittest.TextTestRunner(verbosity=2)
-          suite = unittest.defaultTestLoader.loadTestsFromNames(suites)
-          result = runner.run(suite)
-          if not result.testsRun or not result.wasSuccessful() or result.skipped:
-              raise SystemExit(1)
+          for name in suites:
+              result = runner.run(unittest.defaultTestLoader.loadTestsFromName(name))
+              if (
+                  not result.testsRun
+                  or not result.wasSuccessful()
+                  or result.skipped
+                  or result.expectedFailures
+              ):
+                  raise SystemExit(f"Required Vault compatibility suite did not pass: {name}")
           PY
 
       - name: Require strict hybrid TLS in the supported runtime
@@ -100,7 +107,6 @@ jobs:
               "test_pqc_fallback_contract.FallbackPolicyTests",
               "test_pqc_fallback_contract.OptionalFallbackBackendTests",
               "test_pqc_fallback_contract.FallbackTLSContract",
-              "test_pqc_fallback_contract.PlainVaultFallbackContract",
           )
           runner = unittest.TextTestRunner(verbosity=2)
           for name in suites:

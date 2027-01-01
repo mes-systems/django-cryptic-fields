@@ -20,6 +20,18 @@ description: Guide safe adoption of django-cryptic-fields in a consuming Django 
    documented for this version, say what is missing and stop that part of the
    change. Do not infer public names from another package or from unreleased code.
 
+README sections named below refer to DCF, not the consuming project's README.
+To read the README shipped with the installed wheel, run this in the consumer's
+Python environment:
+
+```sh
+python -c "from importlib.metadata import metadata; print(metadata('django-cryptic-fields')['Description'])"
+```
+
+Alternatively, read the root README in the [DCF source repository](https://github.com/mes-systems/django-cryptic-fields)
+at the exact commit or release tag matching the installation; do not assume
+the default branch matches it.
+
 ## Choose a storage policy
 
 - Where supported, choose a local symmetric backend when a trusted service can
@@ -33,22 +45,22 @@ description: Guide safe adoption of django-cryptic-fields in a consuming Django 
   client for every field or request.
 - Before choosing local AES-256-GCM, identify who enforces the deployment-wide
   key usage budget and how readers select the original key after rotation.
-  See [the AES-256-GCM format and limits](../../README.md#local-aes-256-gcm).
+  See README § **Local AES-256-GCM**.
 - For XChaCha20-Poly1305, verify that the consuming environment includes the
   `xchacha` extra, has a dedicated key and can safely resume writes after a
   restore. Do not substitute IETF ChaCha20-Poly1305 or supply a nonce.
-  See [the XChaCha format and recovery limit](../../README.md#local-xchacha20-poly1305).
+  See README § **Local XChaCha20-Poly1305**.
 - If `DCF_FORCE_NIST_PQC_GUIDANCE` is enabled, use only permitted backend
   types and keep every configured read and write route compliant. Verify the
   actual TLS capability, approved Transit key versions and recoverability
   before enabling strict Vault. Never turn off the flag or automatically add
   an exception on refusal; use only explicitly approved, narrowly scoped
-  `DCF_ACCEPTED_INSECURE_FALLBACKS` members. See [the strict policy](../../README.md#enforcing-nist-aligned-post-quantum-guidance).
+  `DCF_ACCEPTED_INSECURE_FALLBACKS` members. See README § **Enforcing NIST-aligned post-quantum guidance**.
 - If using DCF v1 envelopes, select the adapter explicitly; do not treat an
   outer header as authoritative or probe other formats on failure. Before
   activation, establish reader-first rollout across all consumers and a
   separate key for each route; verify policy/purpose, admission limits and
-  the retained read mapping. See the [envelope API](../../README.md#dcf-v1-envelopes).
+  the retained read mapping. See README § **DCF v1 envelopes**.
 - Separate how existing values are read from how new values are written. Check
   the default and any field override. Do not add a write fallback to mask an
   outage, generate substitute production keys, silently relax guarantees, or
@@ -69,7 +81,7 @@ description: Guide safe adoption of django-cryptic-fields in a consuming Django 
   stops. Handle cleanup timeout within the shutdown hook while the owning
   loop is still running. Await cleanup again within the deployment's shutdown
   deadline, not the Transit operation. This is not a credential reset.
-  For an example see the [README](../../README.md#vault-transit-optional).
+  For a lifecycle example see README § **Vault Transit (optional)**.
 - A sync-only custom backend still works through the registry if it tolerates
   worker threads. Keep a single registry for a non-thread-safe backend. Do not
   use an offload adapter for a connection that requires a particular thread.
@@ -97,7 +109,7 @@ description: Guide safe adoption of django-cryptic-fields in a consuming Django 
   resumption policy separate.
 - Use this API in explicit application jobs. Do not promise automatic ORM
   grouping or substitute decryption plus encryption for native rewrap.
-  See [the README batch example](../../README.md#explicit-batches).
+  See README § **Explicit batches** for a worked example.
 
 ## Change a field or query
 

@@ -3,6 +3,7 @@
 from asyncio import to_thread
 from os import urandom
 
+from ._bytes import base_bytes, is_bytes
 from ._pqc_policy import InsecureFallbacks, check_direct_backend
 from .errors import BackendUnavailableError, ConfigurationError, InvalidCiphertextError
 
@@ -45,10 +46,9 @@ class XChaCha20Poly1305Backend:
 
     def encrypt(self, plaintext: bytes) -> bytes:
         check_direct_backend(self, XChaCha20Poly1305Backend, InsecureFallbacks.XCHACHA20_POLY1305)
-        if not isinstance(plaintext, bytes):
+        if not is_bytes(plaintext):
             raise TypeError("Plaintext must be bytes.")
-        # Read the actual byte buffer without invoking subclass overrides.
-        plaintext = bytes.__getitem__(plaintext, slice(None))
+        plaintext = base_bytes(plaintext)
         try:
             nonce = urandom(_NONCE_BYTES)
             return nonce + self._bindings.crypto_aead_xchacha20poly1305_ietf_encrypt(
@@ -64,7 +64,7 @@ class XChaCha20Poly1305Backend:
 
     @staticmethod
     def _preflight_envelope_ciphertext(ciphertext: bytes) -> None:
-        if not isinstance(ciphertext, bytes):
+        if not is_bytes(ciphertext):
             raise TypeError("Ciphertext must be bytes.")
         if bytes.__len__(ciphertext) < _NONCE_BYTES + _TAG_BYTES:
             raise InvalidCiphertextError("Invalid XChaCha20-Poly1305 ciphertext.")
@@ -72,7 +72,7 @@ class XChaCha20Poly1305Backend:
     def decrypt(self, ciphertext: bytes) -> bytes:
         check_direct_backend(self, XChaCha20Poly1305Backend, InsecureFallbacks.XCHACHA20_POLY1305)
         self._preflight_envelope_ciphertext(ciphertext)
-        ciphertext = bytes.__getitem__(ciphertext, slice(None))
+        ciphertext = base_bytes(ciphertext)
         try:
             return self._bindings.crypto_aead_xchacha20poly1305_ietf_decrypt(
                 ciphertext[_NONCE_BYTES:], _AAD, ciphertext[:_NONCE_BYTES], self._key

@@ -13,9 +13,17 @@ from requests.exceptions import ConnectionError, RequestException, SSLError, Tim
 
 from . import _vault_pqc
 from ._pqc_tls import strict_tls_context
-from ._vault_batch import DETAIL_STATUSES, VaultBatch, _unique_pairs, parse
+from ._vault_batch import DETAIL_STATUSES, VaultBatch, parse
+from ._vault_response import retryable_failure, successful_section, unique_pairs
 from .errors import BackendUnavailableError, BatchFailureReason, RetryableTransportError
 from .vault import VaultAppRole, VaultProfile, _credential
+
+
+class _VaultSession(Session):
+    def get_redirect_target(self, resp: Response) -> None:
+        # Even with allow_redirects=False, Requests consumes redirect bodies
+        # while preparing Response.next. Vault redirects are never followed.
+        return None
 
 
 class _StrictAdapter(HTTPAdapter):
@@ -80,29 +88,25 @@ class _LoopbackHTTPAdapter(HTTPAdapter):
         raise SSLError("Proxies are not supported by strict Vault transport.")
 
 
-def _read_response(
-    send: Callable[[], Response], section: str, *, strict: bool = False
-) -> dict[str, object]:
+def _read_response(send: Callable[[], Response], section: str) -> dict[str, object]:
     # Non-200 responses are never interpreted as application data. Discard remote
     # bodies, URLs and SDK exceptions; they may contain request-specific secrets.
+    status = None
     retryable = False
     try:
         with send() as response:
-            if response.status_code == 200:
-                body = response.json(object_pairs_hook=_unique_pairs) if strict else response.json()
-                if strict and isinstance(body, dict) and body.get("errors", []) != []:
-                    raise ValueError("Invalid Vault response.")
-                data = body.get(section) if isinstance(body, dict) else None
-                if isinstance(data, dict):
+            status = response.status_code
+            if status == 200:
+                data = successful_section(response.json(object_pairs_hook=unique_pairs), section)
+                if data is not None:
                     return data
-            retryable = response.status_code in {429, 502, 503, 504}
     except SSLError:
         pass
     except (Timeout, ConnectionError):
         retryable = True
     except (OSError, RequestException, ValueError, RecursionError):
         pass
-    if retryable:
+    if retryable_failure(status, retryable):
         raise RetryableTransportError("Vault is temporarily unavailable.")
     raise BackendUnavailableError("Vault rejected the request or returned invalid data.")
 
@@ -111,8 +115,11 @@ class VaultHTTP:
     def __init__(self, profile: VaultProfile) -> None:
         VaultProfile._require_current_policy(profile)
         self.profile = profile
-        session = Session()
+        session = _VaultSession()
         session.trust_env = False
+        # hvac's scalar methods do not accept per-call stream=, so configure
+        # its dedicated session. Inspect the status before consuming a body.
+        session.stream = True
         # hvac takes verify from a supplied session ahead of the adapter keyword.
         session.verify = profile.ca_bundle or True
         if profile._strict_pqc:
@@ -164,7 +171,6 @@ class VaultHTTP:
                 use_token=False,
             ),
             "auth",
-            strict=self.profile._strict_pqc,
         )
         token, duration = auth.get("client_token"), auth.get("lease_duration")
         if (
@@ -177,14 +183,17 @@ class VaultHTTP:
         return token, duration
 
     def _metadata(self, path: str) -> dict[str, object]:
+        status = None
         retryable = False
         try:
             with self.adapter.get(
                 url=path, stream=True, headers={"Accept-Encoding": "identity"}
             ) as response:
-                if response.status_code == 200 and response.headers.get(
-                    "Content-Encoding", ""
-                ).lower() in ("", "identity"):
+                status = response.status_code
+                if status == 200 and response.headers.get("Content-Encoding", "").lower() in (
+                    "",
+                    "identity",
+                ):
                     raw = bytearray()
                     for part in response.iter_content(chunk_size=64 * 1024):
                         if len(raw) + len(part) > _vault_pqc.METADATA_LIMIT:
@@ -192,14 +201,13 @@ class VaultHTTP:
                         raw.extend(part)
                     else:
                         return _vault_pqc.metadata_data(bytes(raw))
-                retryable = response.status_code in {429, 502, 503, 504}
         except SSLError:
             pass
         except (Timeout, ConnectionError):
             retryable = True
         except (OSError, RequestException, ValueError):
             pass
-        if retryable:
+        if retryable_failure(status, retryable):
             raise RetryableTransportError("Vault is temporarily unavailable.")
         raise BackendUnavailableError("Vault key metadata could not be verified.")
 
@@ -228,14 +236,12 @@ class VaultHTTP:
                     name=key, plaintext=value, mount_point=mount, key_version=pinned
                 ),
                 "data",
-                strict=strict,
             )
             result = data.get("ciphertext")
         else:
             data = _read_response(
                 lambda: self.transit.decrypt_data(name=key, ciphertext=value, mount_point=mount),
                 "data",
-                strict=strict,
             )
             result = data.get("plaintext")
         if not isinstance(result, str):
@@ -247,6 +253,7 @@ class VaultHTTP:
     def batch(self, mount: str, key: str, batch: VaultBatch) -> list[bytes]:
         VaultProfile._require_current_policy(self.profile)
         op = "encrypt" if batch.encrypt else "decrypt"
+        status = None
         retryable = False
         try:
             with self.adapter.post(
@@ -255,15 +262,16 @@ class VaultHTTP:
                 headers={"Content-Type": "application/json", "Accept-Encoding": "identity"},
                 stream=True,
             ) as response:
+                status = response.status_code
                 raw = bytearray()
-                if response.status_code in DETAIL_STATUSES:
+                if status in DETAIL_STATUSES:
                     if response.headers.get("Content-Encoding", "").lower() not in ("", "identity"):
                         raise batch.fail(BatchFailureReason.INVALID_RESULT)
                     for part in response.iter_content(chunk_size=64 * 1024):
                         if len(raw) + len(part) > batch.response_limit:
                             raise batch.fail(BatchFailureReason.INVALID_RESULT)
                         raw.extend(part)
-                return parse(batch, response.status_code, bytes(raw))
+                return parse(batch, status, bytes(raw))
         except SSLError:
             pass
         except (Timeout, ConnectionError):
@@ -272,7 +280,7 @@ class VaultHTTP:
             pass
         reason = (
             BatchFailureReason.RETRYABLE_TRANSPORT
-            if retryable
+            if retryable_failure(status, retryable, detail_statuses=DETAIL_STATUSES)
             else BatchFailureReason.BACKEND_UNAVAILABLE
         )
         raise batch.fail(reason)

@@ -45,19 +45,57 @@ class FernetBackendTests(unittest.TestCase):
             b"fernet:private-input",
             b"",
         ):
-            with (
-                self.subTest(size=len(value)),
-                self.assertRaisesRegex(InvalidCiphertextError, r"^Invalid Fernet ciphertext\.$"),
-            ):
-                self.adapter.decrypt(value)
+            with self.subTest(size=len(value)):
+                with self.assertRaisesRegex(
+                    InvalidCiphertextError, r"^Invalid Fernet ciphertext\.$"
+                ) as error:
+                    self.adapter.decrypt(value)
+                self.assertIsNone(error.exception.__context__)
 
     def test_bad_configuration_returns_fixed_error_without_key_material(self):
-        for key in ("credential-like-fixture", "ключ", self.key + b"\n", b"", None):
-            with (
-                self.subTest(type=type(key)),
-                self.assertRaisesRegex(ConfigurationError, r"^Invalid Fernet key configuration\.$"),
-            ):
-                FernetBackend(key)  # ty: ignore[invalid-argument-type]
+        for key in ("credential-like-fixture", "k" * 43 + "я", self.key + b"\n", b"", None):
+            with self.subTest(type=type(key)):
+                with self.assertRaisesRegex(
+                    ConfigurationError, r"^Invalid Fernet key configuration\.$"
+                ) as error:
+                    FernetBackend(key)  # ty: ignore[invalid-argument-type]
+                self.assertIsNone(error.exception.__context__)
+
+    def test_only_actual_key_types_are_admitted_without_subclass_callbacks(self):
+        class BytesKey(bytes):
+            @property
+            def __class__(self):
+                raise AssertionError("Do not inspect a bytes subclass's __class__")
+
+            def __len__(self):
+                raise AssertionError("Do not invoke subclass length")
+
+            def __bytes__(self):
+                raise AssertionError("Do not invoke subclass conversion")
+
+        class TextKey(str):
+            @property
+            def __class__(self):
+                raise AssertionError("Do not inspect a str subclass's __class__")
+
+            def __len__(self):
+                raise AssertionError("Do not invoke subclass length")
+
+            def encode(self, *args, **kwargs):
+                raise AssertionError("Do not invoke subclass encoding")
+
+        class InvalidKey:
+            @property
+            def __class__(self):
+                raise AssertionError("Do not invoke proxy class access")
+
+        for key in (BytesKey(self.key), TextKey(self.key.decode("ascii"))):
+            with self.subTest(key_type=type(key)):
+                backend = FernetBackend(key)
+                self.assertEqual(backend.decrypt(self.library.encrypt(b"fixture")), b"fixture")
+        with self.assertRaises(ConfigurationError) as failed:
+            FernetBackend(InvalidKey())  # ty: ignore[invalid-argument-type]
+        self.assertIsNone(failed.exception.__context__)
 
     def test_direct_adapter_api_rejects_text(self):
         with self.assertRaisesRegex(TypeError, "^Plaintext must be bytes.$"):
