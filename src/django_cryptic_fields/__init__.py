@@ -22,6 +22,13 @@ from .errors import (
     RetryableTransportError,
 )
 from .fernet import FernetBackend
+from .hpke import MLKEM1024HPKEBackend, MLKEM1024HPKEEncryptor
+from .rsa import (
+    RSAOAEP256AESGCMBackend,
+    RSAOAEP256AESGCMEncryptor,
+    RSAOAEPBackend,
+    RSAOAEPEncryptor,
+)
 from .xchacha import XChaCha20Poly1305Backend
 
 __all__ = [
@@ -43,6 +50,12 @@ __all__ = [
     "InsecureFallbacks",
     "InvalidCiphertextError",
     "KeyringSnapshot",
+    "MLKEM1024HPKEBackend",
+    "MLKEM1024HPKEEncryptor",
+    "RSAOAEP256AESGCMBackend",
+    "RSAOAEP256AESGCMEncryptor",
+    "RSAOAEPBackend",
+    "RSAOAEPEncryptor",
     "RetryableTransportError",
     "RouteIdentity",
     "XChaCha20Poly1305Backend",

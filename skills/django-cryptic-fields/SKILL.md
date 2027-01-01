@@ -50,6 +50,13 @@ the default branch matches it.
   `xchacha` extra, has a dedicated key and can safely resume writes after a
   restore. Do not substitute IETF ChaCha20-Poly1305 or supply a nonce.
   See README § **Local XChaCha20-Poly1305**.
+- For local public-key encryption, verify the installed version's exact
+  ML-KEM-1024 HPKE or classical RSA profile, provider capability, dedicated
+  key roles and recovery. The HPKE PQ extension is still an IETF draft;
+  never reinterpret stored suite bytes after a provider change. Local RSA
+  is refused under strict PQC. Public-only encryptors are direct writers,
+  not registry/envelope readers, and encryption does not authenticate the
+  sender or bind data to a particular row. See README § **Local asymmetric encryption**.
 - If `DCF_FORCE_NIST_PQC_GUIDANCE` is enabled, use only permitted backend
   types and keep every configured read and write route compliant. Verify the
   actual TLS capability, approved Transit key versions and recoverability

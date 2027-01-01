@@ -1,5 +1,8 @@
 from typing import assert_type
 
+from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
+
 from django_cryptic_fields import (
     AESGCMBackend,
     AsyncBatchCryptoBackend,
@@ -13,7 +16,13 @@ from django_cryptic_fields import (
     FernetBackend,
     InsecureFallbacks,
     KeyringSnapshot,
+    MLKEM1024HPKEBackend,
+    MLKEM1024HPKEEncryptor,
     RouteIdentity,
+    RSAOAEP256AESGCMBackend,
+    RSAOAEP256AESGCMEncryptor,
+    RSAOAEPBackend,
+    RSAOAEPEncryptor,
     XChaCha20Poly1305Backend,
 )
 from django_cryptic_fields.vault import VaultTransitBackend
@@ -82,3 +91,18 @@ def accepted_fallbacks() -> tuple[InsecureFallbacks, ...]:
         InsecureFallbacks.AES_128_GCM,
         InsecureFallbacks.NO_TLS_VAULT,
     )
+
+
+async def asymmetric_contract(rsa_key: RSAPrivateKey, pq_key: MLKEM1024PrivateKey) -> None:
+    raw_rsa: AsyncCryptoBackend = RSAOAEPBackend(rsa_key)
+    hybrid_rsa: AsyncCryptoBackend = RSAOAEP256AESGCMBackend(rsa_key)
+    hpke: AsyncCryptoBackend = MLKEM1024HPKEBackend(pq_key)
+    registry = BackendRegistry({"raw": raw_rsa, "rsa": hybrid_rsa, "pq": hpke}, default="pq")
+    assert_type(await registry.aencrypt(b"data"), bytes)
+    assert_type(await registry.adecrypt(b"data"), bytes)
+    short_writer = RSAOAEPEncryptor(rsa_key.public_key())
+    jwe_writer = RSAOAEP256AESGCMEncryptor(rsa_key.public_key())
+    hpke_writer = MLKEM1024HPKEEncryptor(pq_key.public_key())
+    assert_type(short_writer.encrypt(b"data"), bytes)
+    assert_type(await jwe_writer.aencrypt(b"data"), bytes)
+    assert_type(await hpke_writer.aencrypt(b"data"), bytes)

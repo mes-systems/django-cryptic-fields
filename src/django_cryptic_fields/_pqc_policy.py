@@ -97,11 +97,12 @@ def check_strict_routes(backends: Iterable[object]) -> None:
     from ._envelope import EnvelopeBackend
     from .aead import AESGCMBackend
     from .fernet import FernetBackend
+    from .hpke import MLKEM1024HPKEBackend
     from .xchacha import XChaCha20Poly1305Backend
 
     _, fallbacks = resolve_pqc_policy()
     for backend in backends:
-        if type(backend) is AESGCMBackend:
+        if type(backend) is AESGCMBackend or type(backend) is MLKEM1024HPKEBackend:
             continue
         if type(backend) is FernetBackend and InsecureFallbacks.FERNET in fallbacks:
             continue
