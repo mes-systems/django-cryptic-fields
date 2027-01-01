@@ -158,6 +158,45 @@ class RegistryBatchTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(InvalidCiphertextError):
             registry.decrypt(inputs[1])
 
+    async def test_public_batch_subclasses_keep_results_and_safe_diagnostics(self) -> None:
+        class Rows(list[bytes]):
+            pass
+
+        class VendorBatchError(BatchOperationError):
+            pass
+
+        class Vendor(SyncBatchOnly):
+            def encrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
+                return Rows(b":" + value for value in plaintexts)
+
+            def decrypt_many(self, ciphertexts: Sequence[bytes]) -> list[bytes]:
+                error = VendorBatchError((1,), reason=BatchFailureReason.INVALID_CIPHERTEXT)
+                error.args = (_PRIVATE,)
+                raise error from ValueError(_PRIVATE)
+
+        registry = BackendRegistry({"v": Vendor()}, default="v")
+        inputs = [b"a", b"b", b"a"]
+        for native_async in (False, True):
+            with self.subTest(native_async=native_async):
+                result = (
+                    await registry.aencrypt_many(inputs)
+                    if native_async
+                    else registry.encrypt_many(inputs)
+                )
+                self.assertIs(type(result), list)
+                self.assertEqual(result, [b":a", b":b", b":a"])
+                with self.assertRaises(BatchOperationError) as caught:
+                    if native_async:
+                        await registry.adecrypt_many(result)
+                    else:
+                        registry.decrypt_many(result)
+                error = caught.exception
+                self.assertIs(type(error), BatchOperationError)
+                self.assertEqual(error.indices, (1,))
+                self.assertIs(error.reason, BatchFailureReason.INVALID_CIPHERTEXT)
+                self.assertIsNone(error.__context__)
+                self.assertNotIn(_PRIVATE, diagnostic(error))
+
     async def test_native_error_indices_retry_category_and_redaction_no_fallback(self) -> None:
         class FailedNative(AsyncBatchOnly):
             async def aencrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:

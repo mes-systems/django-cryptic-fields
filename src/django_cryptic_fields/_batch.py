@@ -1,5 +1,6 @@
 """Order-preserving result admission for the registry's explicit batch operations."""
 
+from asyncio import sleep, to_thread
 from collections.abc import Awaitable, Callable, Sequence
 
 from .errors import (
@@ -20,8 +21,25 @@ def batch_values(values: Sequence[bytes]) -> _Values:
         raise TypeError("Batch input must be a sequence of bytes values.")
     items = tuple(values)
     for index, value in enumerate(items):
-        if not isinstance(value, bytes):
-            raise TypeError(f"Batch item at index {index} must be bytes.")
+        _validate_item(index, value)
+    return items
+
+
+def _validate_item(index: int, value: object) -> None:
+    if not isinstance(value, bytes):
+        raise TypeError(f"Batch item at index {index} must be bytes.")
+
+
+async def async_batch_values(values: Sequence[bytes]) -> _Values:
+    if type(values) is not tuple and type(values) is not list:
+        # A custom sequence may run arbitrary synchronous code while iterating.
+        return await to_thread(batch_values, values)
+    # Freeze a builtin list before yielding; no application methods run here.
+    items = tuple(values)
+    for index, value in enumerate(items):
+        if index and index % 1024 == 0:
+            await sleep(0)
+        _validate_item(index, value)
     return items
 
 
@@ -29,9 +47,14 @@ def _error(
     exc: Exception, affected: range | tuple[int, ...], *, native: bool
 ) -> BatchOperationError:
     # Copy only our bounded diagnostics, never the foreign exception or its chain.
-    if native and type(exc) is BatchOperationError:
-        indices = getattr(exc, "indices", None)
-        reason = getattr(exc, "reason", None)
+    if native and isinstance(exc, BatchOperationError):
+        # Subclasses may attach provider messages or override attribute access.
+        # Admit only the original exception's validated public fields below.
+        try:
+            indices = getattr(exc, "indices", None)
+            reason = getattr(exc, "reason", None)
+        except Exception:  # noqa: BLE001 - extension diagnostics are not trusted
+            return BatchOperationError((), reason=BatchFailureReason.INVALID_RESULT)
         if (
             type(indices) is tuple
             and all(type(index) is int and index in affected for index in indices)
@@ -53,8 +76,12 @@ def _error(
 
 
 def _complete(result: object, size: int) -> list[bytes]:
-    if type(result) is not list or len(result) != size:
+    if not isinstance(result, list) or list.__len__(result) != size:
         raise BatchOperationError(tuple(range(size)), reason=BatchFailureReason.INVALID_RESULT)
+    if type(result) is not list:
+        # list[bytes] permits subclasses. Read their underlying list contents
+        # without calling extension-defined iteration, length or copy methods.
+        result = list.copy(result)
     values: list[bytes] = []
     failed: list[int] = []
     for index, value in enumerate(result):

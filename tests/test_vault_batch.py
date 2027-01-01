@@ -337,6 +337,51 @@ class VaultBatchTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     VaultTransitBackend(PROFILE, key="key", max_batch_bytes=value)
 
+    async def test_custom_sequence_preflight_keeps_loop_free_and_cancel_sends_nothing(self):
+        import threading
+        from collections import UserList
+
+        backend = VaultTransitBackend(PROFILE, key="key")
+        registry = BackendRegistry({"v": backend}, default="v")
+        loop = asyncio.get_running_loop()
+        owner = threading.get_ident()
+
+        class Rows(UserList[bytes]):
+            def __init__(self):
+                super().__init__([CIPHER])
+                self.entered, self.finished = asyncio.Event(), asyncio.Event()
+                self.release = threading.Event()
+
+            def __iter__(self):
+                loop.call_soon_threadsafe(self.entered.set)
+                try:
+                    if threading.get_ident() == owner:
+                        raise AssertionError("sequence evaluated on the event loop")
+                    if not self.release.wait(MAX_WAIT):
+                        raise AssertionError("test preflight was not released")
+                    return iter(self.data)
+                finally:
+                    loop.call_soon_threadsafe(self.finished.set)
+
+        for op in (
+            backend.aencrypt_many,
+            backend.adecrypt_many,
+            registry.aencrypt_many,
+            registry.adecrypt_many,
+        ):
+            with self.subTest(operation=op.__qualname__):
+                rows = Rows()
+                task = asyncio.create_task(op(rows))
+                try:
+                    await asyncio.wait_for(rows.entered.wait(), MAX_WAIT)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, MAX_WAIT)
+                finally:
+                    rows.release.set()
+                    await asyncio.wait_for(rows.finished.wait(), MAX_WAIT)
+                self.assertEqual(self.wire, [])
+
     async def test_native_planning_deadline_dispatches_nothing_reports_no_guessed_indices(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Event

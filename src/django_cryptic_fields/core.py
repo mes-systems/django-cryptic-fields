@@ -9,7 +9,7 @@ from types import MappingProxyType
 from typing import Protocol, TypeGuard, TypeVar
 from weakref import WeakSet
 
-from ._batch import async_batch, batch_values, snapshot_batch, sync_batch
+from ._batch import async_batch, async_batch_values, batch_values, snapshot_batch, sync_batch
 from ._sync_gate import SyncGate
 from .errors import ConfigurationError
 
@@ -268,7 +268,7 @@ class BackendRegistry:
         self, plaintexts: Sequence[bytes], *, backend: str | None = None
     ) -> list[bytes]:
         """Encrypt without blocking on legacy implementations, in original order."""
-        inputs = batch_values(plaintexts)
+        inputs = await async_batch_values(plaintexts)
         current = self._resolve(backend)
         if not inputs:
             return []
@@ -279,7 +279,7 @@ class BackendRegistry:
         self, ciphertexts: Sequence[bytes], *, backend: str | None = None
     ) -> list[bytes]:
         """Decrypt without blocking on legacy implementations, in original order."""
-        inputs = batch_values(ciphertexts)
+        inputs = await async_batch_values(ciphertexts)
         current = self._resolve(backend)
         if not inputs:
             return []

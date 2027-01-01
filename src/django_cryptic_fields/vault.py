@@ -485,18 +485,21 @@ class VaultTransitBackend:
         from asyncio import TimeoutError, to_thread, wait_for
 
         from ._vault_async import batch_call
-        from ._vault_batch import plan, snapshot
+        from ._vault_batch import plan
 
-        items = snapshot(values)
-        if not items:
-            return []
+        # Snapshot mutable builtins before yielding. Custom sequences are
+        # materialized by plan() in the worker under the same planning deadline.
+        if type(values) is list or type(values) is tuple:
+            values = tuple(values)
+            if not values:
+                return []
         # Whole-input local format/size preflight can process many items. Never
         # run that work in an ASGI event loop; the worker performs no Vault I/O.
         timed_out = False
         frozen = None
         try:
             frozen = await wait_for(
-                to_thread(plan, items, self._max_batch_items, self._max_batch_bytes, encrypt),
+                to_thread(plan, values, self._max_batch_items, self._max_batch_bytes, encrypt),
                 self._profile.timeout,
             )
         except TimeoutError:

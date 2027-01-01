@@ -11,6 +11,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from test_vault_live import _stop
 
@@ -100,22 +101,40 @@ path "transit/encrypt/receipts" { capabilities = ["update"] }
                     backend = VaultTransitBackend(profile, key="invoices", max_batch_items=2)
                     other = VaultTransitBackend(profile, key="receipts")
                     values = [b"", b"same", b"same", b"\x00\xffsecond", b"last"]
-                    events: list[tuple[str, int, int]] = []
+                    # Record every attempted Transit POST, not just requests with a
+                    # batch_input field. Keep bounded metadata only; no request
+                    # bodies, URLs, credentials or ciphertext.
+                    events: list[tuple[str, str, int | None, int | None]] = []
                     old_sync, old_async = Session.send, httpx.AsyncClient.send
 
-                    def capture(transport, raw, status):
+                    def capture(transport, method, path, raw):
+                        if method != "POST" or not path.startswith("/v1/transit/"):
+                            return None
+                        operation = path.removeprefix("/v1/transit/").partition("/")[0]
+                        if operation not in {"encrypt", "decrypt"}:
+                            operation = "unexpected"
                         data = json.loads(raw)
-                        if "batch_input" in data:
-                            events.append((transport, len(data["batch_input"]), status))
+                        count = len(data["batch_input"]) if "batch_input" in data else None
+                        events.append((transport, operation, count, None))
+                        return len(events) - 1
+
+                    def complete(index, status):
+                        if index is not None:
+                            mode, operation, count, _ = events[index]
+                            events[index] = (mode, operation, count, status)
 
                     def sync(client, request, **kwargs):
+                        index = capture(
+                            "sync", request.method, urlsplit(request.url).path, request.body
+                        )
                         result = old_sync(client, request, **kwargs)
-                        capture("sync", request.body, result.status_code)
+                        complete(index, result.status_code)
                         return result
 
                     async def async_(client, request, **kwargs):
+                        index = capture("async", request.method, request.url.path, request.content)
                         result = await old_async(client, request, **kwargs)
-                        capture("async", request.content, result.status_code)
+                        complete(index, result.status_code)
                         return result
 
                     with (
@@ -125,12 +144,19 @@ path "transit/encrypt/receipts" { capabilities = ["update"] }
                         self.assertEqual(backend.encrypt_many([]), [])
                         self.assertEqual(events, [])
                         sync_result = backend.encrypt_many(values)
-                        self.assertEqual([backend.decrypt(item) for item in sync_result], values)
                         self.assertEqual(
-                            events, [("sync", 2, 200), ("sync", 2, 200), ("sync", 1, 200)]
+                            events, [("sync", "encrypt", count, 200) for count in (2, 2, 1)]
                         )
+                        # The explicit scalar interoperability checks have their
+                        # own witness; they cannot hide extra scalar requests in
+                        # the batch operation above.
+                        events.clear()
+                        self.assertEqual([backend.decrypt(item) for item in sync_result], values)
+                        self.assertEqual(events, [("sync", "decrypt", None, 200)] * len(values))
                         events.clear()
                         different_key = other.encrypt(b"legitimate-but-for-another-key")
+                        self.assertEqual(events, [("sync", "encrypt", None, 200)])
+                        events.clear()
                         malformed_input = [*sync_result[:3], different_key, sync_result[4]]
                         with self.assertRaises(BatchOperationError) as sync_failure:
                             backend.decrypt_many(malformed_input)
@@ -138,12 +164,15 @@ path "transit/encrypt/receipts" { capabilities = ["update"] }
                         self.assertIs(
                             sync_failure.exception.reason, BatchFailureReason.OPERATION_FAILED
                         )
-                        self.assertEqual(events, [("sync", 2, 200), ("sync", 2, 400)])
+                        self.assertEqual(
+                            events, [("sync", "decrypt", 2, 200), ("sync", "decrypt", 2, 400)]
+                        )
                         events.clear()
 
                         async def verify():
                             try:
                                 self.assertEqual(await backend.adecrypt_many([]), [])
+                                self.assertEqual(events, [])
                                 self.assertEqual(await backend.adecrypt_many(sync_result), values)
                                 async_result = await backend.aencrypt_many(values)
                                 self.assertEqual(
@@ -153,14 +182,18 @@ path "transit/encrypt/receipts" { capabilities = ["update"] }
                                 self.assertEqual(
                                     events,
                                     [
-                                        (mode, count, 200)
-                                        for mode in ("async", "async", "sync")
+                                        (mode, operation, count, 200)
+                                        for mode, operation in (
+                                            ("async", "decrypt"),
+                                            ("async", "encrypt"),
+                                            ("sync", "decrypt"),
+                                        )
                                         for count in (2, 2, 1)
                                     ],
                                 )
-                                for bad_values, indices in (
-                                    (malformed_input, (3,)),
-                                    ([different_key, different_key], (0, 1)),
+                                for bad_values, indices, statuses in (
+                                    (malformed_input, (3,), (200, 400)),
+                                    ([different_key, different_key], (0, 1), (400,)),
                                 ):
                                     events.clear()
                                     with self.assertRaises(BatchOperationError) as async_failure:
@@ -172,8 +205,7 @@ path "transit/encrypt/receipts" { capabilities = ["update"] }
                                     )
                                     self.assertEqual(
                                         events,
-                                        ([("async", 2, 200)] if len(indices) == 1 else [])
-                                        + [("async", 2, 400)],
+                                        [("async", "decrypt", 2, status) for status in statuses],
                                     )
                             finally:
                                 await aclose_vault_clients()
