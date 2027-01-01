@@ -9,7 +9,8 @@ import httpx
 
 from . import _vault_pqc
 from ._pqc_tls import strict_tls_context
-from ._vault_batch import DETAIL_STATUSES, VaultBatch, _unique_pairs, parse
+from ._vault_batch import DETAIL_STATUSES, VaultBatch, parse
+from ._vault_response import retryable_failure, successful_section, unique_pairs
 from .errors import BackendUnavailableError, BatchFailureReason, RetryableTransportError
 from .vault import _MAX_CLIENTS, VaultAppRole, VaultProfile, _credential
 
@@ -74,28 +75,23 @@ class VaultAsyncHTTP:
     async def _post(
         self, path: str, payload: dict[str, object], section: str, token: str | None = None
     ) -> dict[str, object]:
+        status: int | None = None
+
+        async def receive() -> dict[str, object] | None:
+            nonlocal status
+            headers = {"X-Vault-Token": token} if token is not None else {}
+            async with self.client.stream("POST", path, headers=headers, json=payload) as response:
+                status = response.status_code
+                if status != 200:
+                    return None
+                await response.aread()
+                return successful_section(response.json(object_pairs_hook=unique_pairs), section)
+
         retryable = False
         try:
-            headers = {"X-Vault-Token": token} if token is not None else {}
-            response = await asyncio.wait_for(
-                self.client.post(path, headers=headers, json=payload), self.timeout
-            )
-            if response.status_code == 200:
-                body = (
-                    response.json(object_pairs_hook=_unique_pairs)
-                    if self.profile._strict_pqc
-                    else response.json()
-                )
-                if (
-                    self.profile._strict_pqc
-                    and isinstance(body, dict)
-                    and body.get("errors", []) != []
-                ):
-                    raise ValueError("Invalid Vault response.")
-                data = body.get(section) if isinstance(body, dict) else None
-                if isinstance(data, dict):
-                    return data
-            retryable = response.status_code in {429, 502, 503, 504}
+            data = await asyncio.wait_for(receive(), self.timeout)
+            if data is not None:
+                return data
         except (asyncio.TimeoutError, httpx.TimeoutException):
             retryable = True
         except httpx.NetworkError as exc:
@@ -108,7 +104,7 @@ class VaultAsyncHTTP:
         except (httpx.HTTPError, OSError, ValueError, RecursionError):
             pass
         # Raise outside handlers so secrets in HTTP exception context aren't retained.
-        if retryable:
+        if retryable_failure(status, retryable):
             raise RetryableTransportError("Vault is temporarily unavailable.")
         raise BackendUnavailableError("Vault rejected the request or returned invalid data.")
 
@@ -130,15 +126,18 @@ class VaultAsyncHTTP:
         return token, duration
 
     async def _metadata(self, path: str, token: str) -> dict[str, object]:
-        async def receive() -> dict[str, object]:
+        status: int | None = None
+
+        async def receive() -> dict[str, object] | None:
+            nonlocal status
             async with self.client.stream(
                 "GET", path, headers={"X-Vault-Token": token, "Accept-Encoding": "identity"}
             ) as response:
-                if response.status_code in {429, 502, 503, 504}:
-                    raise RetryableTransportError("Vault is temporarily unavailable.")
-                if response.status_code == 200 and response.headers.get(
-                    "Content-Encoding", ""
-                ).lower() in ("", "identity"):
+                status = response.status_code
+                if status == 200 and response.headers.get("Content-Encoding", "").lower() in (
+                    "",
+                    "identity",
+                ):
                     raw = bytearray()
                     async for part in response.aiter_bytes(chunk_size=64 * 1024):
                         if len(raw) + len(part) > _vault_pqc.METADATA_LIMIT:
@@ -146,11 +145,13 @@ class VaultAsyncHTTP:
                         raw.extend(part)
                     else:
                         return _vault_pqc.metadata_data(bytes(raw))
-            raise BackendUnavailableError("Vault key metadata could not be verified.")
+            return None
 
         retryable = False
         try:
-            return await asyncio.wait_for(receive(), self.timeout)
+            data = await asyncio.wait_for(receive(), self.timeout)
+            if data is not None:
+                return data
         except (asyncio.TimeoutError, httpx.TimeoutException):
             retryable = True
         except httpx.NetworkError as exc:
@@ -159,7 +160,7 @@ class VaultAsyncHTTP:
             retryable = exc.args == ("Server disconnected without sending a response.",)
         except (httpx.HTTPError, OSError, ValueError):
             pass
-        if retryable:
+        if retryable_failure(status, retryable):
             raise RetryableTransportError("Vault is temporarily unavailable.")
         raise BackendUnavailableError("Vault key metadata could not be verified.")
 
@@ -202,8 +203,10 @@ class VaultAsyncHTTP:
     async def batch(self, mount: str, key: str, batch: VaultBatch, token: str) -> list[bytes]:
         VaultProfile._require_current_policy(self.profile)
         op = "encrypt" if batch.encrypt else "decrypt"
+        status: int | None = None
 
         async def receive() -> tuple[int, bytes]:
+            nonlocal status
             async with self.client.stream(
                 "POST",
                 f"/v1/{mount}/{op}/{key}",
@@ -214,15 +217,16 @@ class VaultAsyncHTTP:
                     "Accept-Encoding": "identity",
                 },
             ) as response:
+                status = response.status_code
                 raw = bytearray()
-                if response.status_code in DETAIL_STATUSES:
+                if status in DETAIL_STATUSES:
                     if response.headers.get("Content-Encoding", "").lower() not in ("", "identity"):
                         raise batch.fail(BatchFailureReason.INVALID_RESULT)
                     async for part in response.aiter_bytes(chunk_size=64 * 1024):
                         if len(raw) + len(part) > batch.response_limit:
                             raise batch.fail(BatchFailureReason.INVALID_RESULT)
                         raw.extend(part)
-                return response.status_code, bytes(raw)
+                return status, bytes(raw)
 
         retryable = False
         try:
@@ -238,7 +242,7 @@ class VaultAsyncHTTP:
             pass
         reason = (
             BatchFailureReason.RETRYABLE_TRANSPORT
-            if retryable
+            if retryable_failure(status, retryable, detail_statuses=DETAIL_STATUSES)
             else BatchFailureReason.BACKEND_UNAVAILABLE
         )
         raise batch.fail(reason)

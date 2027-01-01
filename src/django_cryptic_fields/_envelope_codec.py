@@ -122,29 +122,6 @@ def encode_inner(
     return _prefix(route, policy_id, purpose) + plaintext
 
 
-def decode_inner(
-    authenticated_frame: bytes,
-    route: RouteIdentity,
-    *,
-    policy_id: str,
-    purpose: str,
-    max_plaintext_bytes: int,
-) -> bytes:
-    """Recover bytes only after native authentication and an exact context match.
-
-    The caller supplies already authenticated bytes and the *expected* policy,
-    purpose, and route. A matching prefix alone is not an authenticity check.
-    """
-    offset = _authenticated_payload_offset(
-        authenticated_frame,
-        route,
-        policy_id=policy_id,
-        purpose=purpose,
-        max_plaintext_bytes=max_plaintext_bytes,
-    )
-    return authenticated_frame[offset:]
-
-
 def _authenticated_payload_offset(
     authenticated_frame: bytes,
     route: RouteIdentity,

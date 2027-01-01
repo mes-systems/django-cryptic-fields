@@ -10,13 +10,20 @@ from typing import Protocol, TypeGuard, TypeVar
 from weakref import WeakSet
 
 from ._batch import async_batch, async_batch_values, batch_values, snapshot_batch, sync_batch
+from ._bytes import is_bytes
 from ._pqc_policy import check_strict_routes, force_nist_pqc_guidance
 from ._sync_gate import SyncGate
-from .errors import ConfigurationError
+from .errors import BackendUnavailableError, ConfigurationError
 
 _NAME = compile(r"[A-Za-z][A-Za-z0-9._-]{0,62}")
 _Input = TypeVar("_Input")
 _Result = TypeVar("_Result")
+
+
+def _scalar_result(value: object) -> bytes:
+    if not is_bytes(value):
+        raise BackendUnavailableError("Encryption backend returned a non-bytes result.")
+    return value
 
 
 class CryptoBackend(Protocol):
@@ -230,27 +237,27 @@ class BackendRegistry:
 
     def encrypt(self, plaintext: bytes, *, backend: str | None = None) -> bytes:
         """Encrypt bytes using the chosen backend; a failure is not retried elsewhere."""
-        if not isinstance(plaintext, bytes):
+        if not is_bytes(plaintext):
             raise TypeError("Plaintext must be bytes.")
-        return self._resolve(backend).encrypt(plaintext)
+        return _scalar_result(self._resolve(backend).encrypt(plaintext))
 
     def decrypt(self, ciphertext: bytes, *, backend: str | None = None) -> bytes:
         """Authenticate and decrypt bytes with the chosen backend only."""
-        if not isinstance(ciphertext, bytes):
+        if not is_bytes(ciphertext):
             raise TypeError("Ciphertext must be bytes.")
-        return self._resolve(backend).decrypt(ciphertext)
+        return _scalar_result(self._resolve(backend).decrypt(ciphertext))
 
     async def aencrypt(self, plaintext: bytes, *, backend: str | None = None) -> bytes:
         """Encrypt bytes natively if supported, otherwise off the event loop."""
-        if not isinstance(plaintext, bytes):
+        if not is_bytes(plaintext):
             raise TypeError("Plaintext must be bytes.")
-        return await self._resolve(backend).aencrypt(plaintext)
+        return _scalar_result(await self._resolve(backend).aencrypt(plaintext))
 
     async def adecrypt(self, ciphertext: bytes, *, backend: str | None = None) -> bytes:
         """Decrypt bytes through the chosen backend only, with the same errors as decrypt."""
-        if not isinstance(ciphertext, bytes):
+        if not is_bytes(ciphertext):
             raise TypeError("Ciphertext must be bytes.")
-        return await self._resolve(backend).adecrypt(ciphertext)
+        return _scalar_result(await self._resolve(backend).adecrypt(ciphertext))
 
     def encrypt_many(
         self, plaintexts: Sequence[bytes], *, backend: str | None = None

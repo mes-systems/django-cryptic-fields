@@ -3,9 +3,11 @@
 from asyncio import to_thread
 from base64 import b64decode, urlsafe_b64encode
 from binascii import Error as Base64Error
+from typing import cast
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from ._bytes import base_bytes, is_bytes
 from ._pqc_policy import InsecureFallbacks, check_direct_backend
 from .errors import ConfigurationError, InvalidCiphertextError
 
@@ -31,24 +33,26 @@ class FernetBackend:
     def __init__(self, key: bytes | str) -> None:
         check_direct_backend(self, FernetBackend, InsecureFallbacks.FERNET)
         try:
-            if isinstance(key, str):
-                encoded = key.encode("ascii")
-            elif isinstance(key, bytes):
-                encoded = key
+            if issubclass(type(key), str) and str.__len__(cast(str, key)) == 44:
+                encoded = str.encode(cast(str, key), "ascii")
+            elif is_bytes(key) and bytes.__len__(key) == 44:
+                encoded = base_bytes(key)
             else:
                 raise TypeError
-            if len(encoded) != 44 or _decode_canonical(encoded) is None:
+            if _decode_canonical(encoded) is None:
                 raise ValueError
             self._fernet = Fernet(encoded)
+            return
         except (ValueError, TypeError):
-            raise ConfigurationError("Invalid Fernet key configuration.") from None
+            pass
+        raise ConfigurationError("Invalid Fernet key configuration.")
 
     def encrypt(self, plaintext: bytes) -> bytes:
         """Return the standard authenticated Fernet token for these bytes."""
         check_direct_backend(self, FernetBackend, InsecureFallbacks.FERNET)
-        if not isinstance(plaintext, bytes):
+        if not is_bytes(plaintext):
             raise TypeError("Plaintext must be bytes.")
-        return self._fernet.encrypt(plaintext)
+        return self._fernet.encrypt(base_bytes(plaintext))
 
     @staticmethod
     def _envelope_ciphertext_bound(plaintext_size: int) -> int:
@@ -57,7 +61,7 @@ class FernetBackend:
 
     @staticmethod
     def _preflight_envelope_ciphertext(ciphertext: bytes) -> None:
-        if not isinstance(ciphertext, bytes):
+        if not is_bytes(ciphertext):
             raise TypeError("Ciphertext must be bytes.")
         raw = _decode_canonical(ciphertext)
         if (
@@ -71,11 +75,15 @@ class FernetBackend:
     def decrypt(self, ciphertext: bytes) -> bytes:
         """Reject invalid tokens without returning plaintext, empty values, or fallbacks."""
         check_direct_backend(self, FernetBackend, InsecureFallbacks.FERNET)
+        if not is_bytes(ciphertext):
+            raise TypeError("Ciphertext must be bytes.")
+        ciphertext = base_bytes(ciphertext)
         self._preflight_envelope_ciphertext(ciphertext)
         try:
             return self._fernet.decrypt(ciphertext)
         except InvalidToken:
-            raise InvalidCiphertextError("Invalid Fernet ciphertext.") from None
+            pass
+        raise InvalidCiphertextError("Invalid Fernet ciphertext.")
 
     async def aencrypt(self, plaintext: bytes) -> bytes:
         """Run the thread-safe Fernet operation off the event loop."""

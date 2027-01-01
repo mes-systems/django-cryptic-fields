@@ -8,7 +8,8 @@ from unittest.mock import patch
 from cryptography.fernet import Fernet
 
 from django_cryptic_fields import BackendRegistry
-from django_cryptic_fields._envelope import EnvelopeBackend, EnvelopeLimits, _base_bytes
+from django_cryptic_fields._bytes import base_bytes
+from django_cryptic_fields._envelope import EnvelopeBackend, EnvelopeLimits
 from django_cryptic_fields._envelope_codec import EnvelopeSuite, RouteIdentity
 from django_cryptic_fields._keyring import KeyringSnapshot
 from django_cryptic_fields.aead import AESGCMBackend
@@ -108,6 +109,12 @@ class _Impostor:
 
 
 class EnvelopeAdapterTests(unittest.TestCase):
+    def test_local_routes_read_actual_bytes_directly_as_well_as_in_envelopes(self) -> None:
+        for backend in (AESGCMBackend(bytes(range(32))), FernetBackend(Fernet.generate_key())):
+            with self.subTest(backend=type(backend).__name__):
+                token = backend.encrypt(_OverriddenBytes(b"sample"))
+                self.assertEqual(backend.decrypt(_OverriddenBytes(token)), b"sample")
+
     def test_exact_concrete_suite_and_snapshot_binding(self) -> None:
         old = FernetBackend(Fernet.generate_key())
         current = AESGCMBackend(bytes(range(32)))
@@ -235,7 +242,7 @@ class AsyncEnvelopeAdapterTests(unittest.IsolatedAsyncioTestCase):
         )
         small, large = _OverriddenBytes(b"abc"), _OverriddenBytes(b"abcd")
         with (
-            patch("django_cryptic_fields._envelope._base_bytes") as normalize,
+            patch("django_cryptic_fields._envelope.base_bytes") as normalize,
             patch.object(AESGCMBackend, "encrypt") as encrypt,
             patch.object(AESGCMBackend, "decrypt") as decrypt,
         ):
@@ -298,9 +305,9 @@ class AsyncEnvelopeAdapterTests(unittest.IsolatedAsyncioTestCase):
         def observe(value: bytes) -> bytes:
             if type(value) is not bytes:
                 threads.append(threading.get_ident())
-            return _base_bytes(value)
+            return base_bytes(value)
 
-        with patch("django_cryptic_fields._envelope._base_bytes", side_effect=observe):
+        with patch("django_cryptic_fields._envelope.base_bytes", side_effect=observe):
             (token,) = await adapter.aencrypt_many([_OverriddenBytes(b"x")])
             self.assertEqual(await adapter.adecrypt_many([_OverriddenBytes(token)]), [b"x"])
         self.assertEqual(len(threads), 2)

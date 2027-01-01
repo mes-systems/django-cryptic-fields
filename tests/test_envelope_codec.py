@@ -4,10 +4,11 @@ import unittest
 from dataclasses import FrozenInstanceError, replace
 from typing import Any, cast
 
+from django_cryptic_fields import AESGCMBackend, EnvelopeBackend, EnvelopeLimits, KeyringSnapshot
 from django_cryptic_fields._envelope_codec import (
     EnvelopeSuite,
     RouteIdentity,
-    decode_inner,
+    _authenticated_payload_offset,
     encode_header,
     encode_inner,
     split_envelope,
@@ -21,10 +22,12 @@ ROUTE = RouteIdentity(EnvelopeSuite.AES_256_GCM, "Key-1", 0x01020304)
 PLAIN = b"\x00\xff\n\x00"
 
 
-def decode(
+def payload_offset(
     frame: bytes, route: RouteIdentity = ROUTE, policy: str = "Invoices", purpose: str = "field.v2"
-) -> bytes:
-    return decode_inner(frame, route, policy_id=policy, purpose=purpose, max_plaintext_bytes=4)
+) -> int:
+    return _authenticated_payload_offset(
+        frame, route, policy_id=policy, purpose=purpose, max_plaintext_bytes=4
+    )
 
 
 class HeaderContractTests(unittest.TestCase):
@@ -101,15 +104,27 @@ class InnerContractTests(unittest.TestCase):
                     frame,
                 )
                 self.assertEqual(
-                    decode_inner(
+                    _authenticated_payload_offset(
                         frame,
                         ROUTE,
                         policy_id="Invoices",
                         purpose="field.v2",
                         max_plaintext_bytes=len(plain),
                     ),
-                    plain,
+                    len(PREFIX),
                 )
+
+    def test_public_reader_returns_payload_of_external_frame_at_exact_budget(self):
+        native = AESGCMBackend(bytes(range(32)))
+        record = HEADER + native.encrypt(PREFIX + PLAIN)
+        reader = EnvelopeBackend(
+            keyring=KeyringSnapshot(active=ROUTE, routes={ROUTE: "local"}),
+            backends={"local": native},
+            policy_id="Invoices",
+            purpose="field.v2",
+            limits=EnvelopeLimits(max_plaintext_bytes=len(PLAIN), max_token_bytes=len(record)),
+        )
+        self.assertEqual(reader.decrypt(record), PLAIN)
 
     def test_one_change_to_domain_or_routing_identity_is_rejected(self):
         frame = PREFIX + PLAIN
@@ -125,22 +140,22 @@ class InnerContractTests(unittest.TestCase):
                 self.subTest(route=route, policy=policy, purpose=purpose),
                 self.assertRaises(InvalidCiphertextError),
             ):
-                decode(frame, route, policy, purpose)
+                payload_offset(frame, route, policy, purpose)
 
     def test_policy_and_purpose_boundaries_cannot_be_shifted(self):
         # Both combinations concatenate to "abc"; lengths prevent that ambiguity.
         frame = b"DCF-inner\x01\x01a\x02bc" + HEADER
-        self.assertEqual(decode(frame, ROUTE, "a", "bc"), b"")
+        self.assertEqual(payload_offset(frame, ROUTE, "a", "bc"), len(frame))
         with self.assertRaises(InvalidCiphertextError):
-            decode(frame, ROUTE, "ab", "c")
+            payload_offset(frame, ROUTE, "ab", "c")
 
     def test_wrong_magic_version_and_truncated_prefix_rejected(self):
         for frame in [b"d" + PREFIX[1:], PREFIX[:9] + b"\x02" + PREFIX[10:], HEADER + PLAIN]:
             with self.subTest(frame=frame), self.assertRaises(InvalidCiphertextError):
-                decode(frame)
+                payload_offset(frame)
         for size in range(len(PREFIX)):
             with self.subTest(size=size), self.assertRaises(InvalidCiphertextError):
-                decode(PREFIX[:size])
+                payload_offset(PREFIX[:size])
 
     def test_input_and_recovered_plaintext_limits_are_not_frame_limits(self):
         for cap in (len(PLAIN) - 1, 0):
@@ -154,7 +169,7 @@ class InnerContractTests(unittest.TestCase):
                         max_plaintext_bytes=cap,
                     )
                 with self.assertRaises(InvalidCiphertextError):
-                    decode_inner(
+                    _authenticated_payload_offset(
                         PREFIX + PLAIN,
                         ROUTE,
                         policy_id="Invoices",
@@ -165,7 +180,7 @@ class InnerContractTests(unittest.TestCase):
     def test_maximum_context_identifiers_do_not_consume_plaintext_budget(self):
         policy, purpose = "A" * 63, "Z" * 63
         frame = b"DCF-inner\x01\x3f" + policy.encode() + b"\x3f" + purpose.encode() + HEADER + PLAIN
-        self.assertEqual(decode(frame, ROUTE, policy, purpose), PLAIN)
+        self.assertEqual(payload_offset(frame, ROUTE, policy, purpose), len(frame) - len(PLAIN))
         self.assertEqual(
             encode_inner(PLAIN, ROUTE, policy_id=policy, purpose=purpose, max_plaintext_bytes=4),
             frame,
@@ -208,7 +223,9 @@ class ConfigurationContractTests(unittest.TestCase):
             with self.assertRaises(ConfigurationError):
                 encode_inner(b"", ROUTE, policy_id=name, purpose="ok", max_plaintext_bytes=0)
             with self.assertRaises(ConfigurationError):
-                decode_inner(PREFIX, ROUTE, policy_id="ok", purpose=name, max_plaintext_bytes=0)
+                _authenticated_payload_offset(
+                    PREFIX, ROUTE, policy_id="ok", purpose=name, max_plaintext_bytes=0
+                )
         with self.assertRaises(FrozenInstanceError):
             cast(Any, ROUTE).version = 1
         bad_route: Any = (EnvelopeSuite.FERNET, "k", 1)
@@ -224,7 +241,7 @@ class ConfigurationContractTests(unittest.TestCase):
                 with self.assertRaises(ConfigurationError):
                     encode_inner(b"", ROUTE, policy_id="p", purpose="a", max_plaintext_bytes=limit)
                 with self.assertRaises(ConfigurationError):
-                    decode_inner(
+                    _authenticated_payload_offset(
                         PREFIX, ROUTE, policy_id="p", purpose="a", max_plaintext_bytes=limit
                     )
 
@@ -239,4 +256,6 @@ class ConfigurationContractTests(unittest.TestCase):
                 with self.assertRaises(TypeError):
                     encode_inner(value, ROUTE, policy_id="p", purpose="a", max_plaintext_bytes=4)
                 with self.assertRaises(TypeError):
-                    decode_inner(value, ROUTE, policy_id="p", purpose="a", max_plaintext_bytes=4)
+                    _authenticated_payload_offset(
+                        value, ROUTE, policy_id="p", purpose="a", max_plaintext_bytes=4
+                    )

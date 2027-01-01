@@ -5,6 +5,7 @@ import traceback
 import unittest
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock
 
 from cryptography.fernet import Fernet
 
@@ -138,6 +139,24 @@ class RegistryBatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(board.encrypted, [])
         self.assertEqual(board.decrypted, [])
 
+    async def test_bytes_subclasses_but_not_bytes_proxies_are_dispatched(self) -> None:
+        class Payload(bytes):
+            pass
+
+        backend = Scalar()
+        registry = BackendRegistry({"v": backend}, default="v")
+        impostor = Mock(spec=bytes)
+        with self.assertRaisesRegex(TypeError, "index 1"):
+            registry.encrypt_many([b"first", impostor])
+        with self.assertRaisesRegex(TypeError, "index 1"):
+            await registry.aencrypt_many([b"first", impostor])
+        with self.assertRaises(TypeError):
+            registry.encrypt(impostor)
+        with self.assertRaises(TypeError):
+            await registry.adecrypt(impostor)
+        self.assertEqual((backend.encrypted, backend.decrypted), ([], []))
+        self.assertEqual(registry.encrypt_many([Payload(b"ok")]), [b":ok"])
+
     async def test_scalar_error_redacted_original_index_and_no_later_dispatch(self) -> None:
         backend = Scalar()
         registry = BackendRegistry({"v": backend}, default="v")
@@ -197,6 +216,55 @@ class RegistryBatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(error.__context__)
                 self.assertNotIn(_PRIVATE, diagnostic(error))
 
+    async def test_foreign_exception_classification_ignores_class_property(self):
+        class Failure(Exception):
+            @property
+            def __class__(self):
+                raise AssertionError("Do not invoke provider class property")
+
+        class TypedFailure(RetryableTransportError):
+            @property
+            def __class__(self):
+                raise AssertionError("Do not invoke provider class property")
+
+        class Native(SyncBatchOnly):
+            def encrypt_many(self, plaintexts):
+                raise failure
+
+            async def aencrypt(self, plaintext):
+                return plaintext
+
+            async def adecrypt(self, ciphertext):
+                return ciphertext
+
+            async def aencrypt_many(self, plaintexts):
+                raise failure
+
+            async def adecrypt_many(self, ciphertexts):
+                raise failure
+
+        class Wrapped(SyncBatchOnly):
+            def encrypt_many(self, plaintexts):
+                raise failure
+
+        for failure, reason in (
+            (Failure(_PRIVATE), BatchFailureReason.OPERATION_FAILED),
+            (TypedFailure(_PRIVATE), BatchFailureReason.RETRYABLE_TRANSPORT),
+        ):
+            for backend in (Native(), Wrapped()):
+                with self.subTest(failure=type(failure), backend=type(backend)):
+                    registry = BackendRegistry({"v": backend}, default="v")
+                    with self.assertRaises(BatchOperationError) as failed:
+                        registry.encrypt_many([b"item"])
+                    self.assertIs(failed.exception.reason, reason)
+                    self.assertEqual(failed.exception.indices, ())
+                    self.assertIsNone(failed.exception.__context__)
+                    with self.assertRaises(BatchOperationError) as failed:
+                        await registry.aencrypt_many([b"item"])
+                    self.assertIs(failed.exception.reason, reason)
+                    self.assertEqual(failed.exception.indices, ())
+                    self.assertIsNone(failed.exception.__context__)
+
     async def test_native_error_indices_retry_category_and_redaction_no_fallback(self) -> None:
         class FailedNative(AsyncBatchOnly):
             async def aencrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
@@ -255,7 +323,12 @@ class RegistryBatchTests(unittest.IsolatedAsyncioTestCase):
                 return self.response
 
         malformed: list[bytes] = [b"first", _PRIVATE]  # ty: ignore[invalid-assignment]
-        for response, affected in (([b"truncated"], (0, 1)), (malformed, (1,))):
+        for response, affected in (
+            ([b"truncated"], (0, 1)),
+            (malformed, (1,)),
+            (Mock(spec=list), (0, 1)),
+            ([b"first", Mock(spec=bytes)], (1,)),
+        ):
             with self.subTest(affected=affected):
                 backend = MalformedNative(response)
                 registry = BackendRegistry({"v": backend}, default="v")
@@ -380,6 +453,23 @@ class RegistryBatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await asyncio.wait_for(second, 5), [b":second"])
         self.assertEqual(first, [b":first"])
         self.assertIsNot(first, backend.buffer)
+
+    def test_only_real_failure_reasons_reach_batch_diagnostics(self) -> None:
+        proxy = Mock(spec=BatchFailureReason)
+        with self.assertRaises(TypeError):
+            BatchOperationError((), reason=proxy)
+
+        class Misclassified(SyncBatchOnly):
+            def encrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
+                failure = BatchOperationError((0,))
+                failure.reason = proxy
+                raise failure
+
+        registry = BackendRegistry({"v": Misclassified()}, default="v")
+        with self.assertRaises(BatchOperationError) as failed:
+            registry.encrypt_many([b"first"])
+        self.assertIs(failed.exception.reason, BatchFailureReason.INVALID_RESULT)
+        self.assertEqual(failed.exception.indices, ())
 
     def test_batch_diagnostics_pickle_only_public_index_and_reason(self) -> None:
         for indices in ((), (3, 5)):

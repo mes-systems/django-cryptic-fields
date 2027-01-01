@@ -108,6 +108,40 @@ class PoolTests(unittest.TestCase):
             VaultTransitBackend(PROFILE, key="one").encrypt(b"a")
             self.assertEqual(make.call_count, 3)
 
+    def test_reset_drains_other_profiles_and_quarantines_only_the_failed_close(self):
+        from unittest.mock import MagicMock
+
+        from django_cryptic_fields import BackendUnavailableError
+
+        failed, healthy = MagicMock(), MagicMock()
+        for wire in failed, healthy:
+            wire.call.return_value = "vault:v1:YWJj"
+        failed.close.side_effect = OSError("private disposal detail")
+        other = replace(PROFILE, namespace="other")
+        stale = VaultTransitBackend(PROFILE, key="key")
+        neighbor = VaultTransitBackend(other, key="key")
+        with (
+            patch.object(vault, "_clients", vault._Clients()),
+            patch.object(vault, "_MAX_CLIENTS", 1),
+            patch.object(vault, "_new_client", side_effect=[failed, healthy, healthy]) as open_,
+        ):
+            self.assertEqual(stale.encrypt(b"a"), b"vault:v1:YWJj")
+            self.assertEqual(neighbor.encrypt(b"b"), b"vault:v1:YWJj")
+            for _ in range(2):
+                with self.assertRaises(BackendUnavailableError) as failure:
+                    close_vault_clients()
+                self.assertIs(type(failure.exception), BackendUnavailableError)
+                self.assertIsNone(failure.exception.__context__)
+            failed.close.assert_called_once_with()
+            healthy.close.assert_called_once_with()
+            with self.assertRaises(BackendUnavailableError) as exhausted:
+                stale.encrypt(b"no replacement")
+            self.assertIs(type(exhausted.exception), BackendUnavailableError)
+            self.assertEqual(open_.call_count, 2)
+            self.assertEqual(neighbor.encrypt(b"c"), b"vault:v1:YWJj")
+            close_vault_clients(other)
+            self.assertEqual(healthy.close.call_count, 2)
+
     def test_concurrent_leases_and_close_while_running(self):
         ready, resume = Barrier(3, timeout=5), Event()
 

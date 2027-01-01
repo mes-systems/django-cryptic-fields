@@ -173,7 +173,7 @@ provide a universal post-quantum PKI guarantee.
 
 From a checkout, activate a virtual environment with pip 25.1+ and run:
 
-    python -m pip install --group quality '.[vault,xchacha]'
+    python -m pip install --group quality -e '.[vault,xchacha]'
     ruff check src tests
     ruff format --check src tests
     ty check --error-on-warning src tests
@@ -333,8 +333,10 @@ Cancelling a queued fallback call before dispatch drops it. Once the thread has
 started the operation, cancelling the coroutine does not stop that thread or undo
 its work. This fallback calls the **same backend**, not a substitute after failure.
 
-The methods above operate on one value at a time. For several values, use the
-explicit batch API below.
+The methods above operate on one value at a time. Inputs must be actual
+bytes (genuine subclasses are accepted); a custom backend returning a non-bytes
+scalar result raises `BackendUnavailableError` rather than returning that value.
+For several values, use the explicit batch API below.
 
 ## Explicit batches
 
@@ -560,16 +562,21 @@ without making a Vault request: an item that does not fit yields
 When the outcome of an attempted request is unknown, diagnostics may cover its
 entire chunk. Later chunks are not sent after an error.
 
-**Connections.** Supply an HTTPS origin (no path or trailing slash); TLS
-verification is mandatory. The default uses the transport’s default CA bundle.
-For private PKI, pass the absolute path to the CA bundle. Direct requests
+**Connections.** Supply an HTTPS origin (no path or trailing slash). DCF
+always verifies certificates and hostnames on HTTPS. For the sole opt-in
+exception for a plaintext loopback origin, see [explicit policy exceptions](#explicit-policy-exceptions).
+HTTPS uses the transport's default CA bundle unless you supply an absolute
+path to a private CA bundle. Direct requests
 only: no ambient proxy credentials, client certificates, or redirects.
 Point to a serving endpoint, not a standby that sends 307. The configurable
 `timeout` sets connect and read inactivity limits for sync calls; the async
-transport bounds waiting for transport startup or handoff and applies a timeout
-around each HTTP POST. AppRole login and Transit are separate HTTP requests,
-so this is not an end-to-end deadline. DCF does not retry the operation or switch backends on
-failure. A failure after dispatch does not prove Vault did not process it.
+transport bounds waiting for transport startup or handoff, large scalar codec
+work, and each HTTP POST. Large scalar Base64 preparation and result
+validation run in worker threads; the HTTP client remains native async. A
+preparation timeout sends nothing. AppRole login and Transit are separate HTTP
+requests, so this is not an end-to-end deadline. DCF does not retry the operation
+or switch backends on failure. A failure after dispatch does not prove Vault
+did not process it.
 For single-value calls, malformed Vault ciphertext raises
 `InvalidCiphertextError`. A refusal from Vault is not assumed to be data
 corruption: failed permissions, TLS, unexpected responses, and malformed
@@ -651,7 +658,14 @@ cached authentication state, retires sync sessions and asks owning loops to
 retire async transports; it does not wait for those async transports to close
 or revoke Vault tokens. Call it from synchronous code, not directly on the
 serving event loop, and still await owner-loop cleanup at ASGI shutdown.
-On rotation, replace the old backends with newly configured ones.
+On rotation, replace the old backends with newly configured ones. A failed or abandoned
+sync transport retirement leaves its slot quarantined for the process lifetime;
+reset still attempts to close other sessions. Both process-wide reset and
+matching async cleanup report the persistent failure as
+`BackendUnavailableError`. Healthy slots remain available; if all eight slots
+are permanently quarantined, further calls fail rather than retry
+indefinitely. Drain and restart the affected worker instead of retrying an
+uncertain close.
 
 **AppRole.** Instead of a static token, configure exactly one AppRole. Use
 [Vault AppRole](https://developer.hashicorp.com/vault/docs/auth/approle) with a

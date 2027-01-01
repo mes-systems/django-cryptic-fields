@@ -6,6 +6,7 @@ import json
 import re
 from typing import NoReturn
 
+from ._vault_response import successful_section, unique_pairs
 from .errors import BackendUnavailableError, BatchFailureReason, BatchOperationError
 
 METADATA_LIMIT = 1024 * 1024
@@ -26,19 +27,16 @@ def _version(value: object) -> int:
 
 
 def metadata_data(raw: bytes) -> dict[str, object]:
-    from ._vault_batch import _unique_pairs
-
     def reject_constant(_: str) -> NoReturn:
         raise ValueError
 
     if not raw or len(raw) > METADATA_LIMIT:
         _deny()
     try:
-        envelope = json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=reject_constant)
-        if isinstance(envelope, dict) and envelope.get("errors", []) == []:
-            data = envelope.get("data")
-            if isinstance(data, dict):
-                return data
+        envelope = json.loads(raw, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
+        data = successful_section(envelope, "data")
+        if data is not None:
+            return data
     except (ValueError, RecursionError):
         pass
     _deny()

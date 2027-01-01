@@ -263,6 +263,10 @@ class StrictTransitWireTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(_EXTRA, "requires the vault extra")
 class LoopbackFallbackTransportTests(unittest.IsolatedAsyncioTestCase):
+    LOGIN = "/v1/auth/approle/login"
+    KEYS = "/v1/transit/keys/app"
+    ENCRYPT = "/v1/transit/encrypt/app"
+
     async def asyncSetUp(self):
         from test_pqc_vault_profile import policy
 
@@ -326,6 +330,7 @@ class LoopbackFallbackTransportTests(unittest.IsolatedAsyncioTestCase):
             server.shutdown()
             thread.join(timeout=3)
             server.server_close()
+            self.assertFalse(thread.is_alive(), "HTTP test peer did not exit")
 
         self.addCleanup(stop)
         host, port = server.server_address[:2]
@@ -382,84 +387,98 @@ class LoopbackFallbackTransportTests(unittest.IsolatedAsyncioTestCase):
 
         proxy, redirected = self._serve(lambda *_: (500, {}, {}))
         origin, seen = self._serve(self._reply)
+        proxy_env = {name: proxy for name in ("http_proxy", "https_proxy", "all_proxy")}
+        proxy_env.update({name.upper(): value for name, value in proxy_env.items()})
+        proxy_env.update({"no_proxy": "", "NO_PROXY": ""})
         with (
-            patch.dict(
-                environ,
-                {
-                    **{
-                        name: proxy
-                        for name in (
-                            "HTTP_PROXY",
-                            "http_proxy",
-                            "HTTPS_PROXY",
-                            "https_proxy",
-                            "ALL_PROXY",
-                            "all_proxy",
-                        )
-                    },
-                    "NO_PROXY": "",
-                    "no_proxy": "",
-                },
-            ),
-            self.policy(True, [self.fallback]),
+            patch.dict(environ, proxy_env),
             patch(
                 "django_cryptic_fields._pqc_tls.require_strict_tls_support",
                 side_effect=ConfigurationError("Unavailable runtime"),
             ) as capability,
         ):
-            backend = self._backend(origin)
-            expected = b"vault:v3:YWJj"
-            self.assertEqual(backend.encrypt(b"x"), expected)
-            self.assertEqual(await backend.aencrypt_many([b"x", b"y"]), [expected, expected])
+            for native_async in (False, True):
+                accepted = [self.fallback]
+                with self.subTest(native_async=native_async), self.policy(True, accepted):
+                    seen.clear()
+                    backend = self._backend(origin)
+                    scalar = await backend.aencrypt(b"x") if native_async else backend.encrypt(b"x")
+                    expected = b"vault:v3:YWJj"
+                    self.assertEqual(scalar, expected)
+                    # Cross clients: both reuse the lease from the first scalar login.
+                    batch = (
+                        backend.encrypt_many([b"x", b"y"])
+                        if native_async
+                        else await backend.aencrypt_many([b"x", b"y"])
+                    )
+                    self.assertEqual(batch, [expected, expected])
+                    self.assertEqual(
+                        [(method, path, token) for method, path, token, _ in seen],
+                        [
+                            ("POST", self.LOGIN, None),
+                            ("GET", self.KEYS, _TOKEN),
+                            ("POST", self.ENCRYPT, _TOKEN),
+                            ("GET", self.KEYS, _TOKEN),
+                            ("POST", self.ENCRYPT, _TOKEN),
+                            ("POST", self.ENCRYPT, _TOKEN),
+                        ],
+                    )
+                    self.assertEqual(
+                        seen[0][3], {"role_id": "role-fixture", "secret_id": "secret-fixture"}
+                    )
+                    self.assertEqual(seen[2][3], {"plaintext": "eA==", "key_version": 3})
+                    self.assertEqual(
+                        [
+                            (row["plaintext"], row["key_version"])
+                            for *_, body in seen[4:]
+                            for row in body["batch_input"]
+                        ],
+                        [("eA==", 3), ("eQ==", 3)],
+                    )
+                    accepted.clear()  # In-place removal must not edit the cached profile snapshot.
+                    with self.assertRaises(ConfigurationError):
+                        backend.encrypt(b"x")
+                    with self.assertRaises(ConfigurationError):
+                        await backend.aencrypt(b"x")
+                for leftover in ([], [self.fallback]):
+                    with self.policy(False, leftover):
+                        with self.assertRaises(ConfigurationError):
+                            backend.encrypt(b"x")
+                        with self.assertRaises(ConfigurationError):
+                            await backend.aencrypt(b"x")
+                self.assertEqual(len(seen), 6)
+                await self._close_pools()
             capability.assert_not_called()
-        paths = [path for _, path, _, _ in seen]
-        self.assertEqual(paths.count("/v1/auth/approle/login"), 1)  # shared sync/async token lease
-        self.assertEqual(paths.count("/v1/transit/keys/app"), 2)
-        self.assertEqual(paths.count("/v1/transit/encrypt/app"), 3)
-        self.assertFalse(redirected)
-        for _, path, token, _ in seen:
-            if path != "/v1/auth/approle/login":
-                self.assertEqual(token, _TOKEN)
-        before = len(seen)
-        for value in (True, False):
-            with self.policy(value):
-                with self.assertRaises(ConfigurationError):
-                    backend.encrypt(b"x")
-                with self.assertRaises(ConfigurationError):
-                    await backend.aencrypt(b"x")
-        self.assertEqual(len(seen), before)
+            self.assertEqual(redirected, [])
 
     async def test_real_weak_metadata_and_redirect_never_dispatch_crypto_or_follow(self):
         target, redirected = self._serve(lambda *_: (500, {}, {}))
-        for mode in ("weak", "login_redirect", "metadata_redirect", "crypto_redirect"):
+        for refused_at, weak, expected in (
+            (self.LOGIN, False, [self.LOGIN]),
+            (self.KEYS, False, [self.LOGIN, self.KEYS]),
+            (self.KEYS, True, [self.LOGIN, self.KEYS]),
+            (self.ENCRYPT, False, [self.LOGIN, self.KEYS, self.ENCRYPT]),
+        ):
 
-            def reply(method, path, payload, mode=mode):
-                should_redirect = (
-                    mode == "login_redirect"
-                    and path.endswith("/login")
-                    or mode == "metadata_redirect"
-                    and "/keys/" in path
-                    or mode == "crypto_redirect"
-                    and "/encrypt/" in path
-                )
-                if should_redirect:
+            def reply(method, path, payload, refused_at=refused_at, weak=weak):
+                if path == refused_at and not weak:
                     return 307, {"Location": target + "/redirected"}, {}
-                return self._reply(method, path, payload, weak=mode == "weak")
+                return self._reply(method, path, payload, weak=weak)
 
             origin, seen = self._serve(reply)
             with self.policy(True, [self.fallback]):
-                for asynchronous in (False, True):
-                    with self.subTest(mode=mode, asynchronous=asynchronous):
+                for native_async in (False, True):
+                    with self.subTest(refused_at=refused_at, weak=weak, native_async=native_async):
+                        seen.clear()
                         backend = self._backend(origin)
                         with self.assertRaises(BackendUnavailableError):
-                            if asynchronous:
+                            if native_async:
                                 await backend.aencrypt(b"x")
                             else:
                                 backend.encrypt(b"x")
+                        self.assertEqual([path for _, path, _, _ in seen], expected)
+                        self.assertEqual(redirected, [])
                         await self._close_pools()
-            if mode != "crypto_redirect":
-                self.assertFalse(any("/encrypt/" in path for _, path, _, _ in seen))
-            self.assertFalse(redirected)
 
     async def test_private_transport_rejects_another_origin_and_revocation_after_metadata(self):
         from requests.exceptions import SSLError
@@ -493,14 +512,15 @@ class LoopbackFallbackTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(redirected)
         for asynchronous in (False, True):
             with self.policy(True, [self.fallback]):
+                seen.clear()
                 backend = self._backend(origin)
                 with self.assertRaises(ConfigurationError):
                     if asynchronous:
                         await backend.aencrypt(b"x")
                     else:
                         backend.encrypt(b"x")
+                self.assertEqual([path for _, path, _, _ in seen], [self.LOGIN, self.KEYS])
             await self._close_pools()
-        self.assertFalse(any("/encrypt/" in path for _, path, _, _ in seen))
 
     async def test_real_ipv6_loopback_origin(self):
         origin, seen = self._serve(self._reply, ipv6=True)

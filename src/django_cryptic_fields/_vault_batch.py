@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from uuid import uuid4
 
 from . import vault
+from ._bytes import base_bytes, is_bytes
+from ._vault_response import RETRYABLE_STATUSES, successful_section, unique_pairs
 from .errors import BackendUnavailableError, BatchFailureReason, BatchOperationError
 
 START = b'{"batch_input":['
@@ -20,7 +22,6 @@ _PREFIX_BYTES = 32 + 1  # UUID.hex + ":"
 MAX_BATCH_ITEMS = 1024
 MAX_BATCH_BYTES = 1024 * 1024
 DETAIL_STATUSES = frozenset({200, 400, 500})
-RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,11 +118,12 @@ def preflight(
         len(START + item_field + _REFERENCE + _row_end(encrypt, key_version) + END) + _PREFIX_BYTES
     )
     for index, value in enumerate(values):
-        if not isinstance(value, bytes):
+        if not is_bytes(value):
             raise TypeError("Every batch item must be bytes.")
         # Check the final single-row frame before allocating Base64 or decoding a
         # purported ciphertext. Invalid types/formats never dispatch a partial batch.
-        value_length = 4 * ((len(value) + 2) // 3) if encrypt else len(value)
+        length = bytes.__len__(value)
+        value_length = 4 * ((length + 2) // 3) if encrypt else length
         if framing + value_length + len(str(index)) > byte_limit:
             raise BatchOperationError((index,), reason=BatchFailureReason.OPERATION_FAILED)
         if not encrypt and not vault._is_native_token(value):
@@ -137,16 +139,10 @@ def plan(
 ) -> _Plan:
     frozen = snapshot(values)
     preflight(frozen, byte_limit, encrypt, key_version)
+    # Normalize only after whole-input size/format admission, so subclass
+    # overrides cannot alter row bytes or the measured wire budget.
+    frozen = tuple(base_bytes(value) for value in frozen)
     return _Plan(frozen, item_limit, byte_limit, encrypt, uuid4().hex + ":", key_version)
-
-
-def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate key in Vault response.")
-        result[key] = value
-    return result
 
 
 def parse(batch: VaultBatch, status: int, raw: bytes) -> list[bytes]:
@@ -156,11 +152,11 @@ def parse(batch: VaultBatch, status: int, raw: bytes) -> list[bytes]:
         raise batch.fail(BatchFailureReason.BACKEND_UNAVAILABLE)
     reply = None
     try:
-        envelope = json.loads(raw, object_pairs_hook=_unique_pairs)
+        envelope = json.loads(raw, object_pairs_hook=unique_pairs)
         if isinstance(envelope, dict):
-            if status == 200 and envelope.get("errors", []) != []:
-                raise batch.fail(BatchFailureReason.INVALID_RESULT)
-            payload = envelope.get("data")
+            payload = (
+                successful_section(envelope, "data") if status == 200 else envelope.get("data")
+            )
             if isinstance(payload, dict):
                 reply = payload.get("batch_results")
     except (ValueError, RecursionError):
