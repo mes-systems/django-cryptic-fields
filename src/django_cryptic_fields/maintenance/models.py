@@ -27,6 +27,7 @@ class JobError(models.TextChoices):
     INVALID_CURSOR = "invalid_cursor"
     UNEXPECTED = "unexpected"
     DISPATCH_EXHAUSTED = "dispatch_exhausted"
+    WINDOW_DEADLINE = "window_deadline"
 
 
 class DispatchExecutor(models.TextChoices):

@@ -1272,6 +1272,59 @@ before `--resume`. If a paused runner is still draining, retry the invocation
 after it has released its lease or expired. Never use the job output as a
 reason to destroy a key.
 
+When the configured envelope has native synchronous batch support, the
+runner can prepare a short window of up to 16 consecutive rows, subject to
+the envelope, transport and 8 MiB library batch bounds. Only a contiguous
+single reader binding with native synchronous batching, and a native active
+writer, may use a window. An outer route is only a grouping hint; every row
+still authenticates. Each logical phase is limited to one independent native
+data request (including the Vault item/body and strict pinned-version bounds);
+otherwise use paced scalar work or a shorter contiguous prefix. Preparation reads
+bounded raw storage and batches logical-route decrypt and re-encrypt before
+any target row locks. It does not call native Transit rewrap on a DCF
+envelope: changing the logical route requires authenticating and replacing
+the inner envelope context. Single-value/scalar-only operations and the
+single-row public API remain available. No database backend switch is needed
+for the maintenance runner.
+
+Windows do not change the durable publication or write unit: each row still
+has its own reservation, lock/compare/write verification and checkpoint in
+one transaction. Permits are paced before crypto, so a native request can
+start several already-admitted rows together; this is not a hard calls/s
+cap. A byte-limited window may leave a prepared suffix uncommitted; it is
+read afresh from the ledger's durable prefix. A permit spent on the next
+contiguous PK that did not fit can be consumed once by the following
+snapshot under the same live claim; no bytes or permit are carried across
+conflict, stop or restart. If a window cannot form a multi-value operation,
+its admitted rows use the ordinary scalar retry path with their existing
+permits. Short remaining slices (two seconds or less) skip window gathering.
+
+A failed logical multi-value response never supplies partial rows or
+triggers an automatic scalar retry. On refusal or uncertain outcome the
+job pauses at its existing checkpoint; after diagnosis resume the same
+job. A known no-write CAS conflict can retry that row from a fresh snapshot,
+but the stale prepared suffix is not committed. Each invocation pins the
+application model, database alias, field and primary-key identities, storage
+names and resolver/PQC policy before the first resolver call. Known change to
+this configuration stops the scan with `policy_changed` rather than adopting
+another scope. Use trusted, stable physical relation names and PostgreSQL
+search paths; concurrent DDL or search-path retargeting is not supported.
+Pause/cancel, claim expiry and policy changes fence new phases and writes.
+The deadline stops new reservations and provider phases, not completion of
+an in-flight request or the bounded CAS of already-completed preparations;
+finite provider timeouts are still essential. If a valid native window reaches
+the deadline before its next phase, the job is `ready` with the non-terminal
+reason `window_deadline`: its next fresh claim runs scalar work from the
+existing checkpoint rather than repeatedly gathering an unaffordable window.
+This hint persists through limited slices until scan completion or an explicit
+pause/resume. Recovery of a lost background claim with no progress likewise
+selects scalar work on the fresh claim; a lost synchronous runner resumes
+conservatively. No caught ambiguous batch failure is replayed automatically.
+The maintenance migration `0004_window_deadline` only adds a status choice;
+before downgrading, drain workers and complete or explicitly pause/resume jobs
+with this transient reason so older code never sees an unrecognized status.
+No raw value, plaintext or replacement is stored in the ledger or broker.
+
 A dry-run reads/authenticates a limited sample but neither writes encrypted
 data nor creates a durable job; it can call decrypt on the configured provider.
 It is not a complete inventory; do not run uncoordinated simultaneous
