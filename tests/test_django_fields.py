@@ -15,12 +15,15 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from decimal import Decimal, Inexact, Rounded, localcontext
 from functools import lru_cache
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import patch
 
 import django
@@ -29,9 +32,10 @@ from django import conf, db, forms
 from django.apps import AppConfig
 from django.core import serializers
 from django.core.exceptions import FieldError, SynchronousOnlyOperation, ValidationError
-from django.db import models
+from django.db import models, transaction
 from django.db.migrations import (
     AddField,
+    AddIndex,
     AlterField,
     CreateModel,
     Migration,
@@ -44,10 +48,14 @@ from django.db.migrations.graph import MigrationGraph
 from django.db.migrations.questioner import MigrationQuestioner
 from django.db.migrations.state import ModelState, ProjectState
 from django.db.migrations.writer import MigrationWriter
+from django.db.models.functions import RowNumber
+from django.db.models.lookups import Exact
 from django.test import override_settings
 
 from django_cryptic_fields import (
     AESGCMBackend,
+    BlindIndexCandidateLimitError,
+    BlindIndexKeyring,
     ConfigurationError,
     EncryptedBigIntegerField,
     EncryptedBinaryField,
@@ -66,6 +74,11 @@ from django_cryptic_fields import (
     InvalidCiphertextError,
     KeyringSnapshot,
     RouteIdentity,
+)
+from django_cryptic_fields.blind_indexes import (
+    BlindIndexPrefix,
+    find_blind_matches,
+    rebuild_blind_index,
 )
 
 _APP = "dcf_fields_contract"
@@ -1096,6 +1109,520 @@ class _TypedOrmContract(unittest.TestCase):
         asyncio.run(interact())
 
 
+_BLIND_PURPOSE = "sample.blind"
+_INDEX_KEYS = {1: bytes(range(32, 64)), 2: bytes(range(64, 96))}
+_PREFIX_LENGTH = 44  # The documented v1 storage width, including version and mode.
+
+
+def _index_resolver(_policy, _purpose):
+    return BlindIndexKeyring(active_version=1, keys=_INDEX_KEYS)
+
+
+def _blind_record_model():
+    class BlindRecord(models.Model):
+        value = EncryptedCharField(
+            policy=_POLICY, purpose=_BLIND_PURPOSE, max_length=80, blind_index="ascii-ci", null=True
+        )
+        other = EncryptedTextField(
+            policy=_POLICY, purpose="sample.other-blind", blind_index="ascii-ci"
+        )
+        exact = EncryptedEmailField(
+            policy=_POLICY, purpose="sample.exact-email", blind_index="exact", null=True
+        )
+        team = models.IntegerField(default=1)
+
+        class Meta:
+            app_label = _APP
+            indexes = (models.Index(BlindIndexPrefix("value"), name="dcf_blind_contract_idx"),)
+
+    return BlindRecord
+
+
+class _BlindIndexOrmContract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.record = _blind_record_model()
+
+        class Grant(models.Model):
+            objects = models.Manager()
+            record = models.ForeignKey(cls.record, on_delete=models.CASCADE, related_name="grants")
+            allowed = models.BooleanField()
+
+            class Meta:
+                app_label = _APP
+
+        cls.grant = Grant
+        with db.connection.schema_editor() as editor:
+            editor.create_model(cls.record)
+            editor.create_model(cls.grant)
+        cls.addClassCleanup(_OrmContract._delete_table, cls.record)
+        cls.addClassCleanup(_OrmContract._delete_table, cls.grant)
+
+    def setUp(self):
+        # Test data includes deliberately corrupt ciphertext. Deletion fixture
+        # housekeeping must not invoke field conversion in Django's collector.
+        with db.connection.cursor() as cursor:
+            for model in (self.grant, self.record):
+                table = db.connection.ops.quote_name(cast(Any, model)._meta.db_table)
+                cursor.execute(f"DELETE FROM {table}")
+
+    def create(self, value=None, *, team=1, exact=None):
+        return self.record.objects.create(value=value, other="Alpha🌍", team=team, exact=exact)
+
+    def matches(self, value, *, field="value", max_candidates=100):
+        return find_blind_matches(
+            self.record.objects.filter(team=1), field, value, max_candidates=max_candidates
+        )
+
+    def test_scoped_equality_and_versioned_framing_leave_ciphertexts_randomized(self):
+        Record = self.record
+        rows = Record.objects.bulk_create(
+            [
+                Record(value="Alpha🌍", other="Alpha🌍", exact="Ada@example.test"),
+                Record(value="aLPHA🌍", other="Alpha🌍", exact="ada@example.test"),
+                Record(value="Alpha🌍", other="Alpha🌍", team=2),
+                Record(value="", other=""),
+                Record(value=None, other=""),
+            ]
+        )
+        first, second, duplicate, empty, missing = [_raw(Record, row.pk, "value") for row in rows]
+        expected = bytes.fromhex(
+            "4443462d6269010100000001857873c1298ef6d01ebf36494a78c136539cfee3d438430a919c77cce29a97b8"
+        )
+        self.assertEqual(first[:_PREFIX_LENGTH], expected)
+        self.assertEqual(second[:_PREFIX_LENGTH], expected)
+        # Identical logical text and field scope must still get fresh
+        # ciphertext, not merely different plaintexts with equal normalized bytes.
+        self.assertEqual(duplicate[:_PREFIX_LENGTH], expected)
+        self.assertNotEqual(first[_PREFIX_LENGTH:], duplicate[_PREFIX_LENGTH:])
+        self.assertNotEqual(_raw(Record, rows[0].pk, "other")[:_PREFIX_LENGTH], expected)
+        self.assertNotEqual(empty[:_PREFIX_LENGTH], expected)
+        self.assertIsNone(missing)
+        self.assertEqual({row.value for row in self.matches("ALPHA🌍")}, {"Alpha🌍", "aLPHA🌍"})
+        self.assertEqual(
+            [row.pk for row in self.matches("ada@example.test", field="exact")], [rows[1].pk]
+        )
+        self.assertEqual([row.pk for row in self.matches("")], [rows[3].pk])
+        self.assertEqual(Record.objects.get(value__isnull=True).pk, rows[4].pk)
+        with self.assertRaises(FieldError):
+            Record.objects.get(value="Alpha🌍")
+        with self.assertRaises(ConfigurationError):
+            self.matches("Alpha🌍", field="team")
+        accented = self.create("Éclair")
+        self.assertEqual([row.pk for row in self.matches("ÉCLAIR")], [accented.pk])
+        self.assertEqual(self.matches("éclair"), [])
+
+    def test_actual_equality_predicate_uses_expression_index(self):
+        record = self.create("Index this")
+        plans = []
+
+        def explain(execute, sql, params, many, context):
+            if "SUBSTR(" in sql.upper() and not sql.startswith("EXPLAIN"):
+                with db.connection.cursor() as cursor:
+                    prefix = (
+                        "EXPLAIN" if db.connection.vendor == "postgresql" else "EXPLAIN QUERY PLAN"
+                    )
+                    cursor.execute(prefix + " " + sql, params)
+                    plans.extend(str(row) for row in cursor.fetchall())
+            return execute(sql, params, many, context)
+
+        with transaction.atomic():
+            if db.connection.vendor == "postgresql":
+                # Force a choice among indexable plans on a one-row fixture.
+                with db.connection.cursor() as cursor:
+                    cursor.execute("SET LOCAL enable_seqscan = off")
+            with db.connection.execute_wrapper(explain):
+                self.assertEqual([row.pk for row in self.matches("index THIS")], [record.pk])
+        self.assertTrue(any("dcf_blind_contract_idx" in plan for plan in plans), plans)
+
+    def test_supplied_token_is_not_a_match_without_plaintext_verification(self):
+        Record = self.record
+        wanted, other = self.create("wanted"), self.create("wrong")
+        prefix = _raw(Record, wanted.pk, "value")[:_PREFIX_LENGTH]
+        old = _raw(Record, other.pk, "value")
+        _replace_raw(Record, other.pk, prefix + old[_PREFIX_LENGTH:], "value")
+        with self.assertRaises(InvalidCiphertextError):
+            self.matches("wanted")
+
+        # An authenticated payload with a wrong plaintext under the candidate
+        # token simulates a collision. SQL-only verification would return it.
+        envelope = _envelope(_POLICY, _BLIND_PURPOSE)
+        collision = envelope.encrypt(prefix + b"DCF-field:text\x01wrong")
+        _replace_raw(Record, other.pk, prefix + collision, "value")
+        self.assertEqual([row.pk for row in self.matches("wanted")], [wanted.pk])
+
+        # A normal presentation hook can mask an original decrypted attribute.
+        # The helper must never verify such a model hook's replacement value.
+        original_from_db = Record.from_db
+
+        def mask(_cls, alias, fields, values):
+            record = original_from_db(alias, fields, values)
+            if record.value == "wrong":
+                record.value = "wanted"
+            return record
+
+        with patch.object(Record, "from_db", classmethod(mask)):
+            self.assertEqual(Record.objects.get(pk=other.pk).value, "wanted")
+            self.assertEqual(
+                Record.objects.values_list("value", flat=True).get(pk=other.pk), "wrong"
+            )
+            self.assertEqual(
+                [(row.pk, row.value) for row in self.matches("wanted")], [(wanted.pk, "wanted")]
+            )
+        with self.assertRaises(BlindIndexCandidateLimitError):
+            self.matches("wanted", max_candidates=1)
+
+    def test_scope_refuses_noncomposable_queries_before_keys_or_sql(self):
+        Record = self.record
+        stale = self.create("previous fixture")
+        latest = self.create("current fixture")
+        scope = Record.objects.filter(team=1)
+
+        def rank():
+            return models.Window(
+                expression=RowNumber(),
+                partition_by=[models.F("team")],
+                order_by=models.F("pk").desc(),
+            )
+
+        selected = scope.annotate(row_rank=rank()).filter(row_rank=1)
+        self.assertEqual([row.pk for row in selected], [latest.pk])
+        # On PostgreSQL DISTINCT ON also selects a representative before the
+        # blind predicate must be applied; filtering it first changes the set.
+        distinct_on = scope.order_by("team", "-pk").distinct("team")
+        if db.connection.vendor == "postgresql":
+            self.assertEqual([row.pk for row in distinct_on], [latest.pk])
+        self.assertNotEqual(stale.pk, latest.pk)
+        unsupported = (
+            selected,
+            scope.alias(row_rank=rank()).filter(row_rank=1),
+            scope.filter(Exact(rank(), 1)),
+            scope.annotate(total=models.Count("pk")).filter(total=1),
+            scope.distinct(),
+            distinct_on,
+            scope[:1],
+            scope.union(scope),
+            scope.values("pk"),
+            scope.values_list("pk", flat=True),
+            scope.extra(select={"untrusted": "1"}),
+            scope.extra(where=["1=1"]),
+            scope.extra(order_by=["pk"]),
+            scope.extra(tables=[Record._meta.db_table]),
+            scope.select_for_update(),
+        )
+        with (
+            patch("django_cryptic_fields.blind_indexes._resolve_blind_keyring") as resolver,
+            _capture_statements() as statements,
+        ):
+            for i, query in enumerate(unsupported):
+                with self.subTest(shape=i), self.assertRaises(ValueError):
+                    find_blind_matches(query, "value", "previous fixture")
+            raw = Record.objects.raw(
+                "SELECT * FROM " + db.connection.ops.quote_name(Record._meta.db_table)
+            )
+            with self.assertRaises(TypeError):
+                find_blind_matches(raw, "value", "previous fixture")
+            resolver.assert_not_called()
+        self.assertEqual(statements, [])
+
+    def test_verified_snapshot_is_immutable_and_does_not_represent_contents(self):
+        from dataclasses import FrozenInstanceError
+
+        from django_cryptic_fields.blind_indexes import BlindIndexMatch
+
+        record = self.create("impossible-to-print-value")
+        (verified,) = self.matches("impossible-to-print-value")
+        self.assertIs(type(verified), BlindIndexMatch)
+        self.assertEqual((verified.pk, verified.value), (record.pk, "impossible-to-print-value"))
+        with self.assertRaises(FrozenInstanceError):
+            setattr(verified, "value", "changed")  # noqa: B010 - exercise runtime immutability
+        sample = BlindIndexMatch(pk="sensitive-id", value="sensitive-value")
+        self.assertNotIn("sensitive-id", repr(sample))
+        self.assertNotIn("sensitive-value", repr(sample))
+
+    def test_composable_row_permissions_keep_q_exists_and_join_scope(self):
+        good, excluded = self.create("same"), self.create("same")
+        self.grant.objects.create(record=good, allowed=True)
+        self.grant.objects.create(record=excluded, allowed=False)
+        Record = self.record
+        row_scope = Record.objects.filter(models.Q(team=1) | models.Q(team=99))
+        permitted = self.grant.objects.filter(record_id=models.OuterRef("pk"), allowed=True)
+        for query in (
+            row_scope.filter(models.Q(pk=good.pk)),
+            row_scope.filter(models.Exists(permitted)),
+            row_scope.filter(grants__allowed=True),
+        ):
+            self.assertEqual([row.pk for row in query], [good.pk])
+            verified = find_blind_matches(query, "value", "same")
+            self.assertEqual([(r.pk, r.value) for r in verified], [(good.pk, "same")])
+
+    def test_database_route_is_resolved_once_and_pinned(self):
+        Record = self.record
+        # Both DBs are actual isolated fixture DBs with the same model schema
+        # and tokens but different rows, not mocked router results or SQL.
+        with db.connections["other"].schema_editor() as editor:
+            editor.create_model(Record)
+        try:
+            first = Record.objects.using("default").create(pk=10013, value="needle", other="")
+            Record.objects.using("other").create(pk=10091, value="needle", other="")
+
+            class AlternatingRouter:
+                def __init__(self):
+                    self.calls = 0
+
+                def db_for_read(self, _model, **_hints):
+                    self.calls += 1
+                    return "default" if self.calls <= 2 else "other"
+
+            router = AlternatingRouter()
+            with override_settings(DATABASE_ROUTERS=[router]):
+                verified = find_blind_matches(Record.objects.filter(team=1), "value", "needle")
+            self.assertEqual([(row.pk, row.value) for row in verified], [(first.pk, "needle")])
+            self.assertEqual(router.calls, 1)
+        finally:
+            with db.connections["other"].schema_editor() as editor:
+                editor.delete_model(Record)
+            db.connections["other"].close()
+
+    def test_normal_writes_and_failures_cannot_desync_index_from_ciphertext(self):
+        Record = self.record
+        row = self.create("first")
+        row.value = "updated"
+        row.save(update_fields=["value"])
+        self.assertEqual(self.matches("first"), [])
+        self.assertEqual([item.pk for item in self.matches("updated")], [row.pk])
+        before = _raw(Record, row.pk, "value")
+        deferred = Record.objects.only("team").get(pk=row.pk)
+        deferred.team = 1
+        deferred.save()
+        self.assertEqual(_raw(Record, row.pk, "value"), before)
+        row.value = "next"
+        with self.assertRaises(TypeError):
+            Record.objects.bulk_update([row], ["value"])
+        with self.assertRaises(TypeError):
+            Record.objects.filter(pk=row.pk).update(value="next")
+        with self.assertRaises(TypeError):
+            Record(pk=row.pk, value="raw", other="ignored").save_base(raw=True)
+        self.assertEqual(_raw(Record, row.pk, "value"), before)
+        self.assertEqual(Record.objects.filter(pk=row.pk).update(value=None), 1)
+        self.assertEqual(self.matches("updated"), [])
+        self.assertIsNone(_raw(Record, row.pk, "value"))
+        with self.assertRaises(ValueError):
+            Record.objects.bulk_create(
+                [Record(value="batch", other=""), Record(value="x" * 81, other="")],
+                batch_size=1,
+            )
+        self.assertEqual(Record.objects.count(), 1)
+        self.assertEqual(self.matches("batch"), [])
+
+    def test_dedicated_ring_is_required_for_writes_and_search_not_for_reads(self):
+        row = self.create("private value")
+        before = _raw(self.record, row.pk, "value")
+
+        def fail(_policy, _purpose):
+            raise RuntimeError("credential that must never appear in diagnostics")
+
+        with override_settings(DCF_FIELD_BLIND_INDEX_RESOLVER=fail):
+            self.assertEqual(self.record.objects.get(pk=row.pk).value, "private value")
+            with self.assertRaises(ConfigurationError) as raised:
+                self.create("private value")
+            self.assertNotIn("credential", str(raised.exception))
+            self.assertIsNone(raised.exception.__context__)
+            with self.assertRaises(ConfigurationError):
+                self.matches("private value")
+        self.assertEqual(_raw(self.record, row.pk, "value"), before)
+        self.assertEqual(self.record.objects.count(), 1)
+
+    def test_rotation_and_postgresql_rebuild(self):
+        Record = self.record
+        older = self.create("Rotate")
+        empty = self.create(None)
+        previous = _raw(Record, older.pk, "value")
+        current = BlindIndexKeyring(active_version=2, keys=_INDEX_KEYS)
+        with override_settings(DCF_FIELD_BLIND_INDEX_RESOLVER=lambda *_: current):
+            fresh = self.create("Rotate")
+            self.assertEqual({r.pk for r in self.matches("rotate")}, {older.pk, fresh.pk})
+            fresh_storage = _raw(Record, fresh.pk, "value")
+            self.assertNotEqual(previous[:_PREFIX_LENGTH], fresh_storage[:_PREFIX_LENGTH])
+            if db.connection.vendor == "sqlite":
+                with self.assertRaises(ConfigurationError):
+                    rebuild_blind_index(Record, "value", older.pk)
+                self.assertEqual(_raw(Record, older.pk, "value"), previous)
+                return
+            self.assertTrue(rebuild_blind_index(Record, "value", older.pk))
+            rebuilt = _raw(Record, older.pk, "value")
+            self.assertEqual(rebuilt[:_PREFIX_LENGTH], fresh_storage[:_PREFIX_LENGTH])
+            self.assertNotEqual(rebuilt[_PREFIX_LENGTH:], fresh_storage[_PREFIX_LENGTH:])
+            self.assertFalse(rebuild_blind_index(Record, "value", older.pk))
+            self.assertFalse(rebuild_blind_index(Record, "value", empty.pk))
+            self.assertEqual(_raw(Record, older.pk, "value"), rebuilt)
+            with self.assertRaises(Record.DoesNotExist):
+                rebuild_blind_index(Record, "value", 10**8)
+        latest = BlindIndexKeyring(active_version=2, keys={2: _INDEX_KEYS[2]})
+        with override_settings(DCF_FIELD_BLIND_INDEX_RESOLVER=lambda *_: latest):
+            self.assertEqual({r.pk for r in self.matches("rotate")}, {older.pk, fresh.pk})
+
+    def test_postgresql_rebuild_waits_for_live_writer_before_reading_plaintext(self):
+        Record = self.record
+        if db.connection.vendor != "postgresql":
+            return  # The preceding test asserts SQLite's refusal contract.
+        row = self.create("before")
+        ready, finished = threading.Event(), threading.Event()
+        worker_pids: list[int] = []
+        owner = threading.get_ident()
+        new = BlindIndexKeyring(active_version=2, keys=_INDEX_KEYS)
+
+        def resolve(policy, purpose):
+            return _index_resolver(policy, purpose) if threading.get_ident() == owner else new
+
+        def rebuild():
+            try:
+                with db.connection.cursor() as cursor:
+                    cursor.execute("SET lock_timeout = '10s'")
+                    cursor.execute("SELECT pg_backend_pid()")
+                    worker_pids.append(cursor.fetchone()[0])
+                ready.set()
+                return rebuild_blind_index(Record, "value", row.pk)
+            finally:
+                db.connections.close_all()
+                finished.set()
+
+        with (
+            override_settings(DCF_FIELD_BLIND_INDEX_RESOLVER=resolve),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            with transaction.atomic():
+                row.value = "changed by writer"
+                row.save(update_fields=["value"])
+                future = pool.submit(rebuild)
+                self.assertTrue(ready.wait(5), "Rebuild worker did not connect")
+                deadline = time.monotonic() + 5
+                with db.connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    writer = cursor.fetchone()[0]
+                    while True:
+                        cursor.execute("SELECT pg_blocking_pids(%s)", worker_pids)
+                        if writer in cursor.fetchone()[0]:
+                            break
+                        if finished.is_set() or time.monotonic() >= deadline:
+                            self.fail("Rebuild did not wait for the writer's live row lock")
+                        finished.wait(0.02)
+            self.assertTrue(future.result(timeout=5))
+        latest = BlindIndexKeyring(active_version=2, keys={2: _INDEX_KEYS[2]})
+        with override_settings(DCF_FIELD_BLIND_INDEX_RESOLVER=lambda *_: latest):
+            self.assertEqual(self.matches("before"), [])
+            (found,) = self.matches("changed by writer")
+        self.assertEqual((found.pk, found.value), (row.pk, "changed by writer"))
+
+    def test_full_field_limits_include_the_wrapper_and_no_unindexed_fallback(self):
+        Record = self.record
+        cap = len(b"DCF-field:text\x01") + _PREFIX_LENGTH + len("é".encode())
+
+        def limited(policy, purpose):
+            limits = EnvelopeLimits(max_plaintext_bytes=cap) if purpose == _BLIND_PURPOSE else None
+            return _envelope(policy, purpose, limits=limits)
+
+        with override_settings(DCF_FIELD_ENVELOPE_RESOLVER=limited):
+            row = self.create("é")
+            row.value = "éa"
+            with self.assertRaises(ValueError):
+                row.save(update_fields=["value"])
+            self.assertEqual(Record.objects.get(pk=row.pk).value, "é")
+        stored = _raw(Record, row.pk, "value")
+
+        def token_limit(policy, purpose):
+            return _envelope(
+                policy, purpose, limits=EnvelopeLimits(max_token_bytes=len(stored) - 1)
+            )
+
+        with override_settings(DCF_FIELD_ENVELOPE_RESOLVER=token_limit):
+            with self.assertRaises(InvalidCiphertextError):
+                Record.objects.get(pk=row.pk)
+            row.value = "é"
+            with self.assertRaises(ValueError):
+                row.save(update_fields=["value"])
+        self.assertEqual(_raw(Record, row.pk, "value"), stored)
+        old = _envelope(_POLICY, _BLIND_PURPOSE).encrypt(b"DCF-field:text\x01legacy, unindexed")
+        _replace_raw(Record, row.pk, old, "value")
+        with self.assertRaises(InvalidCiphertextError):
+            Record.objects.get(pk=row.pk)
+
+    def test_migrations_add_an_indexed_column_without_touching_source_ciphertext(self):
+        model_name = "BlindMigrating"
+        create = Migration("0001_create", _APP)
+        create.operations = [
+            CreateModel(
+                model_name,
+                [
+                    ("id", models.AutoField(primary_key=True)),
+                    ("old", EncryptedTextField(policy=_POLICY, purpose="blind.migration.old")),
+                ],
+            )
+        ]
+        with db.connection.schema_editor() as editor:
+            initial = create.apply(ProjectState(), editor)
+        before = initial.apps.get_model(_APP, model_name)
+        self.addCleanup(_OrmContract._delete_table, before)
+        pk = before.objects.create(old="Stored Secret").pk
+        ciphertext = _raw(before, pk, "old")
+        add = Migration("0002_add", _APP)
+        add.operations = [
+            AddField(
+                model_name.lower(),
+                "new",
+                EncryptedTextField(
+                    policy=_POLICY,
+                    purpose="blind.migration.new",
+                    blind_index="ascii-ci",
+                    null=True,
+                ),
+            ),
+            AddIndex(
+                model_name.lower(),
+                models.Index(BlindIndexPrefix("new"), name="dcf_blind_migration_idx"),
+            ),
+        ]
+        source = MigrationWriter(add).as_string()
+        self.assertIn("blind_index='ascii-ci'", source)
+        self.assertIn("django_cryptic_fields.blind_indexes.BlindIndexPrefix('new')", source)
+        self.assertNotIn("keyring", source)
+        with (
+            override_settings(
+                DCF_FIELD_BLIND_INDEX_RESOLVER=None, DCF_FIELD_ENVELOPE_RESOLVER=None
+            ),
+            db.connection.schema_editor() as editor,
+        ):
+            added = add.apply(initial, editor)
+        after = added.apps.get_model(_APP, model_name)
+        row = after.objects.get(pk=pk)
+        self.assertIsNone(row.new)
+        self.assertEqual(find_blind_matches(after.objects.all(), "new", "stored secret"), [])
+        row.new = row.old
+        row.save(update_fields=["new"])
+        self.assertEqual(_raw(after, pk, "old"), ciphertext)
+        (verified,) = find_blind_matches(after.objects.all(), "new", "stored secret")
+        self.assertEqual((verified.pk, verified.value), (pk, "Stored Secret"))
+
+    def test_async_django_uses_same_indexed_write_hooks(self):
+        Record = self.record
+
+        async def interact():
+            try:
+                row = await Record.objects.acreate(value="Async", other="")
+                row.value = "Second"
+                await row.asave(update_fields=["value"])
+                self.assertEqual(
+                    await sync_to_async(self.matches, thread_sensitive=True)("async"), []
+                )
+                verified = await sync_to_async(self.matches, thread_sensitive=True)("SECOND")
+                self.assertEqual([(item.pk, item.value) for item in verified], [(row.pk, "Second")])
+            finally:
+                await sync_to_async(db.connections.close_all, thread_sensitive=True)()
+
+        asyncio.run(interact())
+
+
 class DjangoFieldTests(unittest.TestCase):
     def test_installed_wheel_on_file_backed_sqlite(self):
         # Existing tests independently configure Django and override global
@@ -1144,10 +1671,17 @@ def _run(mode: str) -> int:
             path = directory
 
         conf.settings.configure(
-            DATABASES={"default": database},
+            DATABASES={
+                "default": database,
+                "other": {
+                    "ENGINE": "django.db.backends.sqlite3",
+                    "NAME": str(Path(directory) / "other.sqlite3"),
+                },
+            },
             INSTALLED_APPS=[ContractApp(_APP, sys.modules[__name__])],
             DEFAULT_AUTO_FIELD="django.db.models.AutoField",
             DCF_FIELD_ENVELOPE_RESOLVER=_resolve,
+            DCF_FIELD_BLIND_INDEX_RESOLVER=_index_resolver,
         )
         django.setup()
         try:
@@ -1164,6 +1698,7 @@ def _run(mode: str) -> int:
                 print("fetch_mode is available starting with Django 6.1", file=sys.stderr)
             suite = unittest.TestSuite(_OrmContract(name) for name in names)
             suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(_TypedOrmContract))
+            suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(_BlindIndexOrmContract))
             result = unittest.TextTestRunner(verbosity=2).run(suite)
             return int(not result.testsRun or not result.wasSuccessful() or bool(result.skipped))
         finally:

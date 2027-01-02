@@ -8,6 +8,7 @@ import struct
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
+from hmac import compare_digest
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 
 from django import forms
@@ -19,6 +20,16 @@ from django.db.models import NOT_PROVIDED
 from django.db.models.lookups import IsNull
 from django.forms.fields import InvalidJSONInput
 
+from ._blind_index import (
+    _INVALID_STORAGE,
+    _PREFIX_BYTES,
+    BlindIndexKeyring,
+    BlindIndexNormalization,
+    _index_scope,
+    _is_normalization,
+    _normalize,
+    _split_indexed,
+)
 from ._envelope import EnvelopeBackend
 from ._envelope_codec import _identifier
 from ._field_codecs import (
@@ -94,6 +105,17 @@ def _resolve_envelope(policy: str, purpose: str) -> EnvelopeBackend:
     return envelope
 
 
+def _resolve_blind_keyring(policy: str, purpose: str) -> BlindIndexKeyring:
+    try:
+        resolver = getattr(settings, "DCF_FIELD_BLIND_INDEX_RESOLVER", None)
+        keyring = resolver(policy, purpose) if callable(resolver) else None
+    except Exception:  # noqa: BLE001 - custom setting/resolver errors may expose secrets
+        keyring = None
+    if type(keyring) is not BlindIndexKeyring:
+        raise ConfigurationError("DCF blind index resolver did not provide a keyring.")
+    return keyring
+
+
 def _text_payload(value: str, limit: int) -> bytes:
     budget = limit - len(_TEXT_V1)
     if len(value) > budget:
@@ -131,6 +153,7 @@ class _FieldWrite:
 
     field: _EncryptedField[Any]
     value: object
+    blind_keyring: BlindIndexKeyring | None = None
 
 
 def _without_form_input(exc: ValidationError) -> list[ValidationError]:
@@ -456,12 +479,25 @@ class _EncryptedField(models.Field, Generic[_T]):
                 return self.get_prep_value(None)
             plaintext = self._prepare_plaintext(value.value)
             envelope = _resolve_envelope(self.policy, self.purpose)
-            payload = self._encode_payload(plaintext, envelope._limits.max_plaintext_bytes)
             # Both supported Django adapters bind bytes as binary values.
-            return envelope.encrypt(payload)
+            return self._encrypt_storage(plaintext, envelope, value.blind_keyring)
         # Bare NULL is allowed for nullable QuerySet.update and AddField. No
         # other bare value or SQL expression can cross this write boundary.
         return self.get_prep_value(value)
+
+    def _encrypt_storage(
+        self,
+        plaintext: _T,
+        envelope: EnvelopeBackend,
+        blind_keyring: BlindIndexKeyring | None,
+        /,
+    ) -> bytes:
+        return envelope.encrypt(
+            self._encode_payload(plaintext, envelope._limits.max_plaintext_bytes)
+        )
+
+    def _decrypt_storage(self, value: bytes, envelope: EnvelopeBackend) -> bytes:
+        return envelope.decrypt(value)
 
     def from_db_value(
         self, value: object, expression: object, connection: BaseDatabaseWrapper
@@ -482,7 +518,7 @@ class _EncryptedField(models.Field, Generic[_T]):
             ):
                 raise InvalidCiphertextError(self._invalid_storage)
             value = value.tobytes()
-        payload = envelope.decrypt(value)
+        payload = self._decrypt_storage(value, envelope)
         try:
             return self._prepare_plaintext(self._decode_payload(payload))
         except (TypeError, ValueError):
@@ -499,6 +535,80 @@ class _EncryptedStringField(_EncryptedField[str]):
     _invalid_storage = "Invalid DCF text field ciphertext."
     _widget: type[forms.Widget] = forms.TextInput
     _syntax_validator: ClassVar[Callable[[str], None] | None] = None
+
+    def __init__(
+        self,
+        verbose_name: str | None = None,
+        name: str | None = None,
+        *,
+        policy: str,
+        purpose: str,
+        max_length: int | None = None,
+        blind_index: BlindIndexNormalization | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.blind_index = blind_index
+        self._check_blind_index()
+        super().__init__(
+            verbose_name, name, policy=policy, purpose=purpose, max_length=max_length, **kwargs
+        )
+
+    def _check_blind_index(self) -> None:
+        if self.blind_index is not None and not _is_normalization(self.blind_index):
+            raise ConfigurationError("Invalid DCF blind index normalization.")
+
+    def _check_configuration(self) -> None:
+        super()._check_configuration()
+        self._check_blind_index()
+
+    def deconstruct(self) -> tuple[str | None, str, list[Any], dict[str, Any]]:
+        name, path, args, kwargs = super().deconstruct()
+        if self.blind_index is not None:
+            kwargs["blind_index"] = self.blind_index
+        return name, path, args, kwargs
+
+    def _blind_input(self, value: object, mode: BlindIndexNormalization) -> bytes:
+        # Same logical validation and maximum admitted plaintext as writes,
+        # independent of the currently configured provider's narrower limits.
+        text = self._prepare_plaintext(value)
+        payload = self._encode_payload(text, _MAX_CODEC_BYTES - _PREFIX_BYTES)
+        return _normalize(payload[len(_TEXT_V1) :], mode)
+
+    def _encrypt_storage(
+        self,
+        plaintext: str,
+        envelope: EnvelopeBackend,
+        blind_keyring: BlindIndexKeyring | None,
+        /,
+    ) -> bytes:
+        mode = self.blind_index
+        if mode is None:
+            return super()._encrypt_storage(plaintext, envelope, blind_keyring)
+        payload = self._encode_payload(
+            plaintext, envelope._limits.max_plaintext_bytes - _PREFIX_BYTES
+        )
+        keyring = blind_keyring or _resolve_blind_keyring(self.policy, self.purpose)
+        prefix = keyring._current(
+            _index_scope(self.policy, self.purpose),
+            mode,
+            _normalize(payload[len(_TEXT_V1) :], mode),
+        )
+        token = envelope.encrypt(prefix + payload)
+        if len(token) + _PREFIX_BYTES > envelope._limits.max_token_bytes:
+            raise ValueError("Blind indexed token exceeds DCF field byte limit.")
+        return prefix + token
+
+    def _decrypt_storage(self, value: bytes, envelope: EnvelopeBackend) -> bytes:
+        mode = self.blind_index
+        if mode is None:
+            return super()._decrypt_storage(value, envelope)
+        if len(value) > envelope._limits.max_token_bytes or not _is_normalization(mode):
+            raise InvalidCiphertextError(_INVALID_STORAGE)
+        prefix, token = _split_indexed(value, mode)
+        payload = envelope.decrypt(token)
+        if not compare_digest(prefix, payload[:_PREFIX_BYTES]):
+            raise InvalidCiphertextError(_INVALID_STORAGE)
+        return payload[_PREFIX_BYTES:]
 
     def to_python(self, value: object) -> str | None:
         # Preserve text's model-level validation contract.
