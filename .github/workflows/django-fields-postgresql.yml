@@ -17,8 +17,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {python: '3.10', django: '==5.2'}
-          - {python: '3.13', django: '>=6.0,<6.1'}
+          - {python: '3.10', django: '==5.2', celery: true}
+          - {python: '3.13', django: '>=6.0,<6.1', celery: true}
           - {python: '3.15', django: '>=6.1.3,<6.2'}
     services:
       postgres:
@@ -32,6 +32,16 @@ jobs:
           - 5432/tcp
         options: >-
           --health-cmd "pg_isready -U dcf_fields_ci -d dcf_fields_ci"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
+      redis:
+        # Docker Official Image Redis 8.0.2-bookworm (disposable loopback broker).
+        image: ${{ matrix.celery && 'redis:8.0.2-bookworm@sha256:b43d2dcbbdb1f9e1582e3a0f37e53bf79038522ccffb56a25858969d7a9b6c11' || '' }}
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
           --health-interval 2s
           --health-timeout 2s
           --health-retries 15
@@ -61,6 +71,30 @@ jobs:
           timeout --kill-after=5s 90s "$py" -I tests/test_django_fields.py postgresql
           timeout --kill-after=5s 120s "$py" -I tests/test_migration_row.py postgresql
           timeout --kill-after=5s 120s "$py" -I tests/test_migration_runner.py postgresql
+          timeout --kill-after=5s 120s "$py" -I tests/test_migration_dispatch.py postgresql
+      - name: Require actual Celery prefork recovery on PostgreSQL and Redis
+        if: matrix.celery
+        env:
+          DCF_TEST_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+          DCF_TEST_CELERY_REDIS_PORT: ${{ job.services.redis.ports[6379] }}
+        run: |
+          set -eu
+          py="$RUNNER_TEMP/dcf-fields-installed/bin/python"
+          set -- "$RUNNER_TEMP/dcf-fields-wheels/"*.whl
+          test "$#" -eq 1
+          "$py" -m pip install "$1[celery]" 'celery[redis]>=5.7,<5.8'
+          "$py" -m pip check
+          timeout --kill-after=5s 120s "$py" -I tests/test_migration_celery.py live
+      - name: Verify the Celery extra explicitly refuses Python 3.15
+        if: matrix.python == '3.15'
+        run: |
+          set -eu
+          py="$RUNNER_TEMP/dcf-fields-installed/bin/python"
+          set -- "$RUNNER_TEMP/dcf-fields-wheels/"*.whl
+          test "$#" -eq 1
+          "$py" -m pip install "$1[celery]"
+          "$py" -m pip check
+          "$py" -I tests/test_migration_celery.py unsupported
       - name: Require real PostgreSQL and strict Vault route migration together
         if: matrix.python == '3.15'
         env:

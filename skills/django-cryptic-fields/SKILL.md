@@ -190,10 +190,20 @@ the default branch matches it.
   bytes before a guarded replacement; never reproduce this with `decrypt` plus
   an unguarded save or `update`. Do not invoke it inside a transaction, switch
   routes mid-job, or use a debug query cursor. Preserve independently keyed
-  blind prefixes; native Vault rewrap, Celery dispatch, authoritative retirement
-  inventory and RST-specific legacy conversion are separate features. Use
+  blind prefixes; native Vault rewrap, authoritative retirement inventory and
+  RST-specific legacy conversion are separate features. Use
   the documented dry-run, status/resume, pause/cancel and bounded runner limits.
   A finished keyset scan is not evidence that a key can be retired.
+- Use E.1 for authorized background work only with the explicit `[celery]`
+  extra on Python 3.10–3.14, one canonical PostgreSQL alias, a dedicated
+  prefork worker/queue and an operator-installed reconciliation schedule.
+  Schedule one durable job with `crypto_rewrap_enqueue` and retain its UUID.
+  Use `crypto_rewrap --status/--pause/--cancel` even during a broker outage.
+  Use `crypto_rewrap_enqueue --resume` after correcting the cause of a pause.
+  Do not manually publish batch tasks or substitute broker retries/result
+  status for the durable ledger. The in-flight and pacing limits are
+  PostgreSQL-local, not an external provider-wide quota or inventory.
+  See README § **Optional background runner with Celery (E.1)**.
 - Do not start a live backfill, change a live key policy, retire a key, or queue
   background operations without separate authorization and an accepted rollback
   plan. Report the exact version, supported path, test coverage, and any
