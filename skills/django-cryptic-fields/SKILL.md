@@ -31,6 +31,14 @@ at the exact matching release tag or commit. Paths below refer to that DCF
 source, not the consumer's repository. For an older version with only a
 README, use its corresponding sections. Never substitute unreleased APIs.
 
+When installing a published distribution, follow the consumer verification in
+`docs/releasing.md` for that version: compare the exact file's approved
+production SHA-256, verify its PEP 740 proofs with the expected repository,
+and check the release workflow, source revision and both SLSA/Publish
+predicates. TestPyPI evidence is not production evidence. Missing or mismatched
+evidence is an unresolved provenance check; successful verification establishes
+origin and integrity, not application safety or suitability.
+
 ## Apply the right boundary
 
 | Task | Read in the matching DCF source | Non-negotiable check |

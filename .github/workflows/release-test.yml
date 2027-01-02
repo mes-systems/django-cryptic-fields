@@ -1,0 +1,90 @@
+name: Test exact release distributions
+
+on:
+  workflow_call:
+    inputs:
+      artifact-id:
+        required: true
+        type: string
+      release-target:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  DCF_RELEASE_TARGET: ${{ inputs.release-target }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {python: '3.10', django: '>=5.2,<5.3'}
+          - {python: '3.11', django: '>=5.2,<5.3', xchacha: latest}
+          - {python: '3.12', django: '>=5.2,<5.3'}
+          - {python: '3.12', django: '>=6.0,<6.1'}
+          - {python: '3.12', django: '>=6.1,<6.2', xchacha: latest}
+          - {python: '3.13', django: '>=5.2,<5.3'}
+          - {python: '3.13', django: '>=6.0,<6.1'}
+          - {python: '3.13', django: '>=6.1,<6.2', xchacha: latest}
+          - {python: '3.14', django: '>=5.2.8,<5.3'}
+          - {python: '3.14', django: '>=6.0,<6.1'}
+          - {python: '3.14', django: '>=6.1,<6.2', xchacha: latest}
+          - {python: '3.15', django: '>=6.1.3,<6.2', xchacha: latest}
+          # Isolated install floors, not production dependency recommendations.
+          - {python: '3.10', django: '==5.2', crypto-floor: '51.0.0', xchacha: floor}
+          - {python: '3.14', django: '==5.2.8', crypto-floor: '51.0.0'}
+          - {python: '3.15', django: '==6.1.3', crypto-floor: '51.0.0'}
+    name: Python ${{ matrix.python }} / Django ${{ matrix.django }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Select exact downloaded distributions
+        id: manifest
+        uses: ./.github/actions/release-wheel
+        with:
+          artifact-id: ${{ inputs.artifact-id }}
+          release-target: ${{ inputs.release-target }}
+          destination: ${{ runner.temp }}/release-wheel
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Test installed exact release wheel
+        env:
+          DJANGO_RANGE: ${{ matrix.django }}
+          CRYPTO_FLOOR: ${{ matrix['crypto-floor'] }}
+          XCHACHA_EDGE: ${{ matrix.xchacha }}
+          WHEEL: ${{ steps.manifest.outputs.wheel }}
+        run: bash scripts/release/test-wheel.sh "$PWD/release-artifacts/dist/$WHEEL" "$RUNNER_TEMP/release-compat"
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Select exact downloaded distributions
+        id: manifest
+        uses: ./.github/actions/release-wheel
+        with:
+          artifact-id: ${{ inputs.artifact-id }}
+          release-target: ${{ inputs.release-target }}
+          destination: ${{ runner.temp }}/release-wheel
+      - name: Installed types, optional integrations, sdist and dependency audit
+        env:
+          WHEEL: ${{ steps.manifest.outputs.wheel }}
+          SDIST: ${{ steps.manifest.outputs.sdist }}
+        run: bash scripts/release/test-package.sh "$PWD/release-artifacts/dist/$WHEEL" "$PWD/release-artifacts/dist/$SDIST"

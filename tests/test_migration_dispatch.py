@@ -996,7 +996,10 @@ def _run() -> int:
                 suite = unittest.defaultTestLoader.loadTestsFromTestCase(_DispatchContract)
                 result = unittest.TextTestRunner(verbosity=2).run(suite)
                 return int(
-                    not result.testsRun or not result.wasSuccessful() or bool(result.skipped)
+                    not result.testsRun
+                    or not result.wasSuccessful()
+                    or bool(result.skipped)
+                    or bool(result.expectedFailures)
                 )
             finally:
                 _, _, plans, _, _ = _components()

@@ -935,7 +935,12 @@ def _run(mode: str) -> int:
             result = unittest.TextTestRunner(verbosity=2).run(
                 unittest.defaultTestLoader.loadTestsFromTestCase(contract)
             )
-            return int(not result.testsRun or not result.wasSuccessful() or bool(result.skipped))
+            return int(
+                not result.testsRun
+                or not result.wasSuccessful()
+                or bool(result.skipped)
+                or bool(result.expectedFailures)
+            )
         finally:
             connections.close_all()
 

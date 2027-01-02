@@ -649,7 +649,10 @@ def _run(mode):
                 suite = unittest.defaultTestLoader.loadTestsFromTestCase(_InventoryContract)
                 result = unittest.TextTestRunner(verbosity=2).run(suite)
                 return int(
-                    not result.testsRun or not result.wasSuccessful() or bool(result.skipped)
+                    not result.testsRun
+                    or not result.wasSuccessful()
+                    or bool(result.skipped)
+                    or bool(result.expectedFailures)
                 )
             finally:
                 MigrationExecutor(db).migrate([(_LEDGER, None)])
