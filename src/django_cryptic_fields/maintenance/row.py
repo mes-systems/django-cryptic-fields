@@ -553,11 +553,14 @@ def _bound_lock_wait(connection: BaseDatabaseWrapper) -> None:
     # This is PostgreSQL SET LOCAL via set_config(..., true). Keep a stricter
     # nonzero database/session policy rather than accidentally extending it.
     with connection.cursor() as cursor:
+        # current_setting returns the GUC's own unit-qualified value.
+        # Avoid scanning pg_settings for every lock; compare as an interval
+        # and pass the original (already accepted) unit string back unchanged.
         cursor.execute(
-            "SELECT pg_catalog.set_config('lock_timeout', "
-            "(CASE WHEN setting::integer BETWEEN 1 AND 5000 "
-            "THEN setting ELSE '5000' END) || 'ms', true) "
-            "FROM pg_catalog.pg_settings WHERE name = 'lock_timeout'"
+            "SELECT pg_catalog.set_config('lock_timeout', CASE "
+            "WHEN setting::interval BETWEEN INTERVAL '1 millisecond' "
+            "AND INTERVAL '5 seconds' THEN setting ELSE '5s' END, true) "
+            "FROM (SELECT pg_catalog.current_setting('lock_timeout') AS setting) AS local_timeout"
         )
 
 
