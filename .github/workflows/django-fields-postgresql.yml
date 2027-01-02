@@ -71,6 +71,7 @@ jobs:
           timeout --kill-after=5s 90s "$py" -I tests/test_django_fields.py postgresql
           timeout --kill-after=5s 90s "$py" -I tests/test_django_fields.py postgresql-batch
           timeout --kill-after=5s 90s "$py" -I tests/test_queryset_batch_postgresql.py
+          timeout --kill-after=5s 90s "$py" -I tests/test_bulk_update_postgresql.py
           timeout --kill-after=5s 120s "$py" -I tests/test_migration_row.py postgresql
           timeout --kill-after=5s 120s "$py" -I tests/test_migration_runner.py postgresql
           timeout --kill-after=5s 120s "$py" -I tests/test_migration_dispatch.py postgresql
@@ -147,3 +148,5 @@ jobs:
             timeout --kill-after=5s 90s "$py" -I tests/test_migration_vault_live.py
           DCF_TEST_VAULT_BINARY="$directory/vault" \
             timeout --kill-after=5s 90s "$py" -I tests/test_queryset_batch_postgresql.py vault
+          DCF_TEST_VAULT_BINARY="$directory/vault" \
+            timeout --kill-after=5s 90s "$py" -I tests/test_bulk_update_postgresql.py vault
