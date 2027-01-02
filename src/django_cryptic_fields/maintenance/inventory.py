@@ -1,4 +1,4 @@
-"""Authenticated, read-only snapshot inventory of explicit PostgreSQL columns."""
+"""Authenticate explicit PostgreSQL field scopes in a bounded read-only snapshot."""
 
 from __future__ import annotations
 
@@ -44,6 +44,8 @@ _SNAPSHOT_ERROR = "Inventory requires an unchanged read-only PostgreSQL snapshot
 
 @dataclass(frozen=True, slots=True)
 class InventoryScope:
+    """Identify a registered local model and field by model label and field name."""
+
     model_label: str
     field_name: str
 
@@ -60,7 +62,10 @@ class InventoryScope:
 
 @dataclass(frozen=True, slots=True)
 class InventoryLimits:
-    """Global row/start budget; duration is cooperative, not a provider timeout."""
+    """Bound the global inventory by page size, inspected rows, and paced starts.
+
+    max_duration is a cooperative duration in seconds, not a provider timeout.
+    """
 
     batch_size: int = 100
     max_rows: int = 5_000
@@ -80,6 +85,8 @@ class InventoryLimits:
 
 @dataclass(frozen=True, slots=True)
 class RouteCount:
+    """Count authenticated values by logical route and observed native Vault and blind-index versions."""
+
     route: str
     vault_version: int | None
     blind_index_version: int | None
@@ -88,6 +95,12 @@ class RouteCount:
 
 @dataclass(frozen=True, slots=True)
 class ScopeInventory:
+    """Counts for one explicit field scope and its current active route.
+
+    Null, invalid, unavailable, and unclassified values are distinct. stop_reason
+    is None only when traversal exhausted this field in the snapshot.
+    """
+
     scope: InventoryScope
     active_route: str
     inspected: int
@@ -102,6 +115,8 @@ class ScopeInventory:
 @dataclass(frozen=True, slots=True)
 class LedgerObservation:
     # None on InventoryReport means the optional ledger could not be inspected.
+    """Observe unsettled jobs, errors, leases, and background reservations in the pinned optional ledger."""
+
     unsettled_jobs: bool
     unresolved_errors: bool
     live_lease: bool
@@ -112,6 +127,13 @@ class LedgerObservation:
 
 @dataclass(frozen=True, slots=True)
 class InventoryReport:
+    """Bounded authenticated inventory for one database alias.
+
+    complete describes traversal of the supplied scopes, not validity of every
+    value. unreadable_rows counts invalid and unavailable values. A None ledger
+    means it could not be inspected, not that no maintenance work exists.
+    """
+
     using: str
     scopes: tuple[ScopeInventory, ...]
     ledger: LedgerObservation | None
@@ -446,11 +468,12 @@ def scan_inventory(
     *,
     limits: InventoryLimits = InventoryLimits(),
 ) -> InventoryReport:
-    """Authenticate explicit scopes in one bounded, read-only PostgreSQL snapshot.
+    """Authenticate explicit field scopes in one bounded, read-only PostgreSQL snapshot.
 
-    Complete means traversal of these scopes at that snapshot only. It does
-    not establish that other aliases, legacy data or backups are covered, or
-    prevent in-flight/old writers after the snapshot. No key is retired.
+    Return per-scope observations and optional ledger state. A complete report means
+    traversal of these scopes at this snapshot; it can still contain unreadable
+    values. Other aliases, legacy data, backups, and writes after the snapshot are
+    not covered. This function does not retire keys or authorize retirement.
     """
     if (
         type(scopes) is not tuple

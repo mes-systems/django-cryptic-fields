@@ -13,11 +13,12 @@ _AAD = b"django-cryptic-fields:raw:v1:xchacha20-poly1305"
 
 
 class XChaCha20Poly1305Backend:
-    """One dedicated 32-byte key; tokens are nonce || ciphertext || full tag.
+    """Encrypt with one dedicated 32-byte key.
 
-    Each write uses a fresh 192-bit OS-random nonce. This assumes independent
-    OS randomness across all writers, including after a VM clone or restore.
-    No counters, fallback algorithm, key discovery, or per-row binding.
+    Each token contains a fresh 192-bit OS-random nonce followed by ciphertext and
+    the full authentication tag. All writers, including restored or cloned virtual
+    machines, must have independent OS randomness. No counters, fallback algorithm,
+    key discovery, or per-row binding is provided.
     """
 
     __slots__ = ("_bindings", "_crypto_error", "_key")
@@ -82,7 +83,7 @@ class XChaCha20Poly1305Backend:
         raise InvalidCiphertextError("Invalid XChaCha20-Poly1305 ciphertext.")
 
     async def aencrypt(self, plaintext: bytes) -> bytes:
-        """Cancellation cannot undo dispatched encryption or reuse its nonce."""
+        """Offload encryption; cancellation does not undo a dispatched operation or make its nonce reusable."""
         check_direct_backend(self, XChaCha20Poly1305Backend, InsecureFallbacks.XCHACHA20_POLY1305)
         return await to_thread(self.encrypt, plaintext)
 

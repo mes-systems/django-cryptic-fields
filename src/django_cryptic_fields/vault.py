@@ -1,4 +1,8 @@
-"""Optional Vault Transit backend. Importing or configuring it does not open a client."""
+"""Optional Vault Transit backend; importing or configuring it opens no HTTP client.
+
+Profiles own process-local authentication and connection state. Async
+transports belong to their event loop.
+"""
 
 from __future__ import annotations
 
@@ -62,7 +66,11 @@ def _is_native_token(token: bytes) -> bool:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class VaultAppRole:
-    """Explicit AppRole credentials; the SecretID must support repeated login."""
+    """Explicit AppRole credentials and authentication mount.
+
+    The SecretID must permit repeated login for the application's authentication
+    lifecycle. DCF does not issue replacement SecretIDs.
+    """
 
     role_id: str = field(repr=False)
     secret_id: str = field(repr=False)
@@ -77,7 +85,17 @@ class VaultAppRole:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class VaultProfile:
-    """Trusted connection and authentication profile for one process-local pool."""
+    """Configure one trusted Vault origin, authentication method, and timeout in seconds.
+
+    Supply exactly one static token or AppRole configuration. The address must be
+    an HTTPS origin without a path; strict policy can explicitly allow literal
+    loopback HTTP. An optional CA bundle is an absolute HTTPS trust-file path.
+    Profiles bind transport and authentication to the configured PQC policy.
+    Construct a new profile when enabling strict mode on a relaxed profile or
+    changing its accepted exceptions; an existing strict profile with no
+    exceptions remains strict if the flag is disabled. Construction does not
+    open a client or authenticate with Vault.
+    """
 
     address: str
     token: str | None = field(default=None, repr=False)
@@ -347,7 +365,13 @@ def _get_pool(state: _Clients, profile: VaultProfile) -> _Pool:
 
 
 def close_vault_clients(profile: VaultProfile | None = None) -> None:
-    """Forget cached tokens and retire connections without revoking in-flight tokens."""
+    """Discard cached tokens and retire process-local connections for one profile or all profiles.
+
+    In-flight tokens are not revoked. The function closes idle sync connections
+    and schedules async transports for closure on their owning loops;
+    failed sync closure raises BackendUnavailableError. Use
+    aclose_vault_clients() on each running loop before shutting it down.
+    """
     state = _clients
     discarded: list[tuple[VaultProfile, _Pool, VaultHTTP]] = []
     with state.lock:
@@ -558,7 +582,18 @@ def _borrow(profile: VaultProfile) -> Generator[VaultHTTP, None, None]:
 
 
 class VaultTransitBackend:
-    """Native Vault ciphertext bytes using one pre-provisioned non-derived Transit key."""
+    """Encrypt and decrypt native Vault Transit tokens with a pre-provisioned key.
+
+    Specify the trusted profile, key name, and Transit mount. Provision the
+    non-derived key in advance; grant update, not create, on its encrypt endpoint
+    to prevent Vault from automatically creating a missing key. DCF exposes no
+    explicit key creation, rotation, or retirement API.
+
+    Native tokens are bytes, not DCF envelopes. Each batch request has item-count
+    and body-byte limits. Validate items before dispatch, split requests as needed,
+    and preserve input order without returning partial results on error. Strict
+    policy checks the TLS profile and approved key metadata at use time.
+    """
 
     __slots__ = ("_key", "_max_batch_bytes", "_max_batch_items", "_mount", "_profile")
 
@@ -663,6 +698,7 @@ class VaultTransitBackend:
         return value.decode("ascii")
 
     def encrypt(self, plaintext: bytes) -> bytes:
+        """Encrypt bytes with the configured Transit key and return the native ciphertext token."""
         VaultTransitBackend._require_current_policy(self)
         value = _encrypt_input(plaintext)
         with _borrow(self._profile) as client:
@@ -670,6 +706,7 @@ class VaultTransitBackend:
         return _encrypt_output(token)
 
     def decrypt(self, ciphertext: bytes) -> bytes:
+        """Decrypt a native Transit token using the configured key; reject malformed tokens."""
         VaultTransitBackend._require_current_policy(self)
         value = self._decrypt_input(ciphertext)
         with _borrow(self._profile) as client:
@@ -677,6 +714,7 @@ class VaultTransitBackend:
         return _decrypt_output(encoded)
 
     async def aencrypt(self, plaintext: bytes) -> bytes:
+        """Encrypt bytes using the running event loop's native Vault HTTP transport."""
         from ._vault_async import call
 
         VaultTransitBackend._require_current_policy(self)
@@ -690,6 +728,7 @@ class VaultTransitBackend:
         return await _scalar_codec(_encrypt_output, token, self._profile.timeout)
 
     async def adecrypt(self, ciphertext: bytes) -> bytes:
+        """Decrypt a native token using the running event loop's native Vault HTTP transport."""
         from ._vault_async import call
 
         VaultTransitBackend._require_current_policy(self)
@@ -701,15 +740,17 @@ class VaultTransitBackend:
         return await _scalar_codec(_decrypt_output, encoded, self._profile.timeout)
 
     def encrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
+        """Encrypt a sequence of bytes in order, splitting requests to fit the wire budget."""
         VaultTransitBackend._require_current_policy(self)
         return self._many(plaintexts, True)
 
     def decrypt_many(self, ciphertexts: Sequence[bytes]) -> list[bytes]:
+        """Decrypt native tokens in order, splitting requests and returning no partial results."""
         VaultTransitBackend._require_current_policy(self)
         return self._many(ciphertexts, False)
 
     def rewrap(self, ciphertext: bytes, *, source_version: int, target_version: int) -> bytes:
-        """Upgrade one raw native Transit token using a single-item rewrap batch."""
+        """Rewrap one native Transit token through rewrap_many(); no plaintext is returned."""
         try:
             return self.rewrap_many(
                 (ciphertext,), source_version=source_version, target_version=target_version
@@ -725,14 +766,17 @@ class VaultTransitBackend:
     def rewrap_many(
         self, ciphertexts: Sequence[bytes], *, source_version: int, target_version: int
     ) -> list[bytes]:
-        """Upgrade bounded raw tokens in the same provisioned AES-256-GCM key.
+        """Rewrap a bounded sequence of raw native tokens within one AES-256-GCM Transit key.
 
-        Both versions are native Transit versions, not DCF envelope routes.
-        The source must be older than the target. The target must be latest at
-        metadata approval; every request and response pins it explicitly.
-        Nonempty input uses a dedicated rewrap/metadata ACL. No plaintext,
-        derived/convergent key, context, AAD or padding API is provided.
-        This returns no partial results, and it does not rotate or retire keys.
+        Specify native Transit versions, not DCF envelope route versions. The source
+        must be older than the target. At metadata approval the target must be latest;
+        each request and response pins that version. Nonempty input requires the
+        rewrap and metadata ACL permissions. Derived or convergent keys, context, AAD,
+        and padding are unsupported. Strict policy requires authoritative historical
+        key-version type evidence and refuses the operation if it is unavailable.
+
+        Return native tokens in input order, without plaintext or partial results.
+        This operation does not rotate or retire the key.
         """
         from ._vault_batch import rewrap_plan
 
@@ -763,10 +807,12 @@ class VaultTransitBackend:
         return result
 
     async def aencrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
+        """Asynchronously encrypt a sequence with the same order and wire limits as encrypt_many()."""
         VaultTransitBackend._require_current_policy(self)
         return await self._amany(plaintexts, True)
 
     async def adecrypt_many(self, ciphertexts: Sequence[bytes]) -> list[bytes]:
+        """Asynchronously decrypt a sequence with the same order and wire limits as decrypt_many()."""
         VaultTransitBackend._require_current_policy(self)
         return await self._amany(ciphertexts, False)
 
@@ -864,7 +910,7 @@ def _pin_plan(frozen: _Plan, version: int) -> _Plan:
 
 
 async def aclose_vault_clients(profile: VaultProfile | None = None) -> None:
-    """Drain and close async transports on the running loop before shutting it down."""
+    """Drain and close async transports for one profile or all profiles on the current running loop."""
     from ._vault_async import close
 
     await close(profile)

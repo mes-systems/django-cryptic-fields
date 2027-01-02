@@ -1,4 +1,4 @@
-"""Bounded JSON for the encrypted field and its default Django form."""
+"""Encode and validate bounded JSON values for encrypted fields and Django forms."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Explicit routing of bytes to local or application-supplied backends."""
+"""Route bytes through an explicit, application-owned encryption backend registry."""
 
 import os
 from asyncio import to_thread, wrap_future
@@ -27,7 +27,12 @@ def _scalar_result(value: object) -> bytes:
 
 
 class CryptoBackend(Protocol):
-    """A trusted byte-to-byte encryption implementation supplied by the application."""
+    """Implement synchronous encryption and decryption of bytes.
+
+    The application owns the backend, its cryptographic guarantees, and its key
+    lifecycle. Reject invalid ciphertext instead of substituting an empty value
+    or trying another backend.
+    """
 
     def encrypt(self, plaintext: bytes) -> bytes: ...
 
@@ -35,7 +40,7 @@ class CryptoBackend(Protocol):
 
 
 class AsyncCryptoBackend(CryptoBackend, Protocol):
-    """Optional extension; both async methods have the same contract as the sync pair."""
+    """Optional asynchronous encryption and decryption with the same byte and error contracts."""
 
     async def aencrypt(self, plaintext: bytes) -> bytes: ...
 
@@ -43,10 +48,11 @@ class AsyncCryptoBackend(CryptoBackend, Protocol):
 
 
 class BatchCryptoBackend(CryptoBackend, Protocol):
-    """Optional sync batch pair with ordered, complete results.
+    """Optional synchronous encryption and decryption of byte sequences.
 
-    For a backend with its own async API, calls may overlap. Implementations
-    must keep each returned list stable so another call cannot change it.
+    Return one result per input in the original order, including duplicates, or
+    raise without returning partial results. A backend with an async API may run
+    concurrent calls; each returned list must remain stable.
     """
 
     def encrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]: ...
@@ -57,7 +63,8 @@ class BatchCryptoBackend(CryptoBackend, Protocol):
 class AsyncBatchCryptoBackend(AsyncCryptoBackend, Protocol):
     """Optional native async batch pair, independent of synchronous batch support.
 
-    Calls may overlap; return a list another call cannot modify.
+    Use the same ordered, complete result contract as BatchCryptoBackend.
+    Calls may overlap, so returned lists must remain stable.
     """
 
     async def aencrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]: ...
@@ -171,16 +178,21 @@ if hasattr(os, "register_at_fork"):
 
 
 class BackendRegistry:
-    """Snapshot of the application's explicit backend mapping.
+    """Route bytes to a snapshot of trusted backend aliases.
 
-    Choose the backend from trusted application configuration. This registry does not
-    infer it from ciphertext, retry with a different backend, or manage key lifecycles.
-    Sync-only extensions are serialized per instance within this registry, including
-    aliases. Synchronous callers can take priority before an async worker starts.
-    Sync-only extensions must support worker threads (not require thread affinity).
-    Share the registry instead of invoking a non-thread-safe backend separately. Cancelling
-    an offloaded call before dispatch drops it. After dispatch, cancellation stops waiting
-    but the sync operation runs to completion before another call can use the backend.
+    Supply named backends and a configured default. Select an alias explicitly or
+    omit it to use the default. The registry does not infer a
+    backend from ciphertext, retry with another backend, or manage keys.
+
+    Each sync-only backend instance, including its aliases, is serialized within
+    this registry. Sync callers can take priority before an async worker starts.
+    Such backends must support worker threads. Share the registry
+    rather than calling a non-thread-safe backend separately. A queued offloaded
+    call can be canceled before dispatch. After dispatch, cancellation stops waiting
+    but does not stop the operation or release the backend to another call.
+
+    Batch methods return ordered lists or raise without partial results. Failed
+    or canceled calls may already have performed provider operations.
     """
 
     __slots__ = ("_backends", "_default")
@@ -247,25 +259,25 @@ class BackendRegistry:
         return provider if _has_sync_batch(provider) else None
 
     def encrypt(self, plaintext: bytes, *, backend: str | None = None) -> bytes:
-        """Encrypt bytes using the chosen backend; a failure is not retried elsewhere."""
+        """Encrypt bytes with the specified backend alias; never retry with another backend."""
         if not is_bytes(plaintext):
             raise TypeError("Plaintext must be bytes.")
         return _scalar_result(self._resolve(backend).encrypt(plaintext))
 
     def decrypt(self, ciphertext: bytes, *, backend: str | None = None) -> bytes:
-        """Authenticate and decrypt bytes with the chosen backend only."""
+        """Decrypt authenticated ciphertext with the specified backend alias only."""
         if not is_bytes(ciphertext):
             raise TypeError("Ciphertext must be bytes.")
         return _scalar_result(self._resolve(backend).decrypt(ciphertext))
 
     async def aencrypt(self, plaintext: bytes, *, backend: str | None = None) -> bytes:
-        """Encrypt bytes natively if supported, otherwise off the event loop."""
+        """Encrypt with a native async method or offload a sync-only backend."""
         if not is_bytes(plaintext):
             raise TypeError("Plaintext must be bytes.")
         return _scalar_result(await self._resolve(backend).aencrypt(plaintext))
 
     async def adecrypt(self, ciphertext: bytes, *, backend: str | None = None) -> bytes:
-        """Decrypt bytes through the chosen backend only, with the same errors as decrypt."""
+        """Decrypt using the same backend selection and error contract as decrypt()."""
         if not is_bytes(ciphertext):
             raise TypeError("Ciphertext must be bytes.")
         return _scalar_result(await self._resolve(backend).adecrypt(ciphertext))
@@ -273,7 +285,7 @@ class BackendRegistry:
     def encrypt_many(
         self, plaintexts: Sequence[bytes], *, backend: str | None = None
     ) -> list[bytes]:
-        """Encrypt a sequence in order, or raise without returning any result."""
+        """Encrypt a byte sequence in order, or raise without returning partial results."""
         inputs = batch_values(plaintexts)
         current = self._resolve(backend)
         if not inputs:
@@ -284,7 +296,7 @@ class BackendRegistry:
     def decrypt_many(
         self, ciphertexts: Sequence[bytes], *, backend: str | None = None
     ) -> list[bytes]:
-        """Decrypt a sequence in order, or raise without returning any result."""
+        """Decrypt a byte sequence in order, or raise without returning partial results."""
         inputs = batch_values(ciphertexts)
         current = self._resolve(backend)
         if not inputs:
@@ -295,7 +307,7 @@ class BackendRegistry:
     async def aencrypt_many(
         self, plaintexts: Sequence[bytes], *, backend: str | None = None
     ) -> list[bytes]:
-        """Encrypt without blocking on legacy implementations, in original order."""
+        """Encrypt a byte sequence in order, using async or offloaded sync operations."""
         inputs = await async_batch_values(plaintexts)
         current = self._resolve(backend)
         if not inputs:
@@ -306,7 +318,7 @@ class BackendRegistry:
     async def adecrypt_many(
         self, ciphertexts: Sequence[bytes], *, backend: str | None = None
     ) -> list[bytes]:
-        """Decrypt without blocking on legacy implementations, in original order."""
+        """Decrypt a byte sequence in order, using async or offloaded sync operations."""
         inputs = await async_batch_values(ciphertexts)
         current = self._resolve(backend)
         if not inputs:

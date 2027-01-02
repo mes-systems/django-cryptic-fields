@@ -1,4 +1,4 @@
-"""Bounded batches over the same storage codecs used by scalar field operations."""
+"""Batch typed storage encryption and decryption within verified ORM field boundaries."""
 
 from __future__ import annotations
 
@@ -283,7 +283,7 @@ class _Cell:
 
 
 def _dispatch_cells(cells: list[_Cell], *, encrypt: bool, byte_limit: int) -> list[bytes]:
-    """Use a single ordered registry batch, then finish under each envelope."""
+    """Dispatch an ordered registry batch, then validate each result using its field envelope."""
     for cell in cells:
         cell.envelope._check_policy()
     items = [cell.prepare(encrypt=encrypt) for cell in cells]
@@ -381,12 +381,11 @@ def _one_wire_group(cells: Iterable[_Cell], *, encrypt: bool) -> bool:
 def _merge_groups(
     groups: Iterable[tuple[_Target, dict[_Position, _Cell]]], *, encrypt: bool
 ) -> Iterator[dict[_Position, _Cell]]:
-    """Merge only intact existing field batches; never fragment one to make room.
+    """Merge intact field batches without splitting one to admit another.
 
-    At most one bounded window of pending cells lives across the statement.
-    Disjoint fields also fence distinct resolver snapshots of the same field.
-    A merge must fit one native wire request (when the provider has a wire
-    cap), so references and pinned version digits cannot add more HTTP calls.
+    Limit pending cells to one bounded window per statement. Do not mix resolver
+    snapshots for the same field. If a provider has a wire cap, admit a merge only
+    when it fits one native request, including references and version digits.
     """
     pending: dict[_Target, dict[_Position, _Cell]] = {}
     for target, cells in groups:
@@ -469,7 +468,7 @@ def insert_groups(
     envelope: EnvelopeBackend,
     values: Iterable[tuple[_Position, _Value]],
 ) -> Iterator[tuple[_Target, dict[_Position, _Cell]]]:
-    """Yield the original groups of one proven field-write binding snapshot."""
+    """Yield original groups for a single verified field-write binding snapshot."""
     target = insert_target(envelope)
     if target is None:
         raise ConfigurationError("Invalid DCF native insert binding.")
@@ -491,7 +490,7 @@ def encrypt_across_groups(
 def encrypt_across_fields(
     values: Iterable[tuple[_Position, _EncryptedField[Any], EnvelopeBackend, _Value]],
 ) -> Iterator[tuple[_Position, bytes]]:
-    """Encrypt prepared cells in a caller-owned bounded group of field snapshots."""
+    """Encrypt prepared cells for a bounded set of field snapshots owned by the caller."""
     buckets: dict[_Target, dict[_Position, _Cell]] = {}
     for position, field, envelope, value in values:
         target = insert_target(envelope)

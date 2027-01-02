@@ -1,4 +1,4 @@
-"""Explicit opt-in Django app for synchronous maintenance state."""
+"""Opt-in Django app for the durable PostgreSQL maintenance ledger."""
 
 from django.apps import AppConfig
 

@@ -1,4 +1,4 @@
-"""Explicit Django equality matching and per-row blind-index rebuilds."""
+"""Verify opt-in blinded text equality matches and rebuild indexes for individual rows."""
 
 from __future__ import annotations
 
@@ -23,17 +23,17 @@ _MAX_VERIFIED_BYTES = 16 * 1024 * 1024
 
 @dataclass(frozen=True, slots=True, repr=False)
 class BlindIndexMatch:
-    """The primary key and original decrypted value in a verified row snapshot."""
+    """Primary key and original decrypted value from one verified row snapshot."""
 
     pk: object
     value: str
 
 
 class BlindIndexPrefix(models.Func):
-    """Expression for a non-unique Django Index over a DCF text field.
+    """Expression for a non-unique Django index over a blind-index-enabled text field.
 
-    This is unverified SQL metadata, not an equality or integrity predicate.
-    Use find_blind_matches for queries returning application-visible matches.
+    The prefix is unverified SQL metadata, not proof of equality or integrity.
+    Use find_blind_matches() to obtain application-visible matches.
     """
 
     arity = 1
@@ -110,12 +110,14 @@ def find_blind_matches(
     *,
     max_candidates: int = 100,
 ) -> list[BlindIndexMatch]:
-    """Return verified equality matches from an already-authorized queryset.
+    """Return verified text equality matches from an already-authorized queryset.
 
-    Supply an ordinary row-filtered, unsliced model queryset. The immutable
-    snapshots contain only a primary key and the verified original decrypted
-    field value from one statement, without model hooks. Corrupt ciphertext
-    aborts the search, as does exceeding the verification budget.
+    Supply an ordinary, row-filtered, unsliced model queryset and an opt-in blind
+    index field. Return immutable primary-key/value snapshots from one statement,
+    without model hooks. Verification raises BlindIndexCandidateLimitError if
+    either max_candidates or the independent 16 MiB cumulative verified UTF-8
+    budget is exceeded, including non-matches. Corrupt ciphertext also raises;
+    no partial match list is returned.
     """
     if type(max_candidates) is not int or not 1 <= max_candidates <= _MAX_CANDIDATES:
         raise ValueError("Invalid DCF blind index candidate limit.")
@@ -158,11 +160,12 @@ def find_blind_matches(
 def rebuild_blind_index(
     model: type[models.Model], field_name: str, pk: Any, *, using: str | None = None
 ) -> bool:
-    """Replace one PostgreSQL field with its active index and fresh ciphertext.
+    """Rebuild one PostgreSQL field's active blind index and fresh ciphertext under a row lock.
 
-    This is an administrative operation on a trusted primary key, not an
-    authorization check. False means SQL NULL or already current. Missing
-    rows, incompatible storage, and read/write errors are raised.
+    This administrative operation accepts a trusted primary key; it does not check
+    authorization. Return True if storage changes, or False for SQL NULL or an
+    already current index. Raise for a missing row, incompatible storage, or a
+    read/write failure.
     """
     field, mode = _get_field(model, field_name)
     alias = using if using is not None else router.db_for_write(model)

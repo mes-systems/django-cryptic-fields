@@ -1,4 +1,4 @@
-"""Order-preserving result admission for the registry's explicit batch operations."""
+"""Validate ordered, complete backend batch results without implying that failed operations had no side effects."""
 
 from asyncio import sleep, to_thread
 from collections.abc import Awaitable, Callable, Sequence

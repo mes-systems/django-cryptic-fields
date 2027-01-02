@@ -1,4 +1,4 @@
-"""Loaded on first Transit operation only. No process-global environment credentials."""
+"""Synchronous Vault HTTP transport, initialized on use without ambient credentials."""
 
 import ssl
 from collections.abc import Callable

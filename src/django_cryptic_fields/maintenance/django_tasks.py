@@ -1,4 +1,4 @@
-"""Explicit opt-in Django Tasks publisher backed by a qualified Ox worker."""
+"""Opt-in Django Tasks publisher for a qualified Ox worker and the DCF durable ledger."""
 
 from __future__ import annotations
 
@@ -152,7 +152,7 @@ def _publisher(using: str) -> Task:
 
 
 def check_publisher(using: str) -> None:
-    """Refuse unsupported opt-in configuration before scheduling a job."""
+    """Validate the configured Django Tasks publisher and refuse unsupported execution settings."""
     _publisher(using)
 
 
@@ -170,7 +170,7 @@ def _publish(task: Task, publication: Publication) -> None:
 
 
 def reconcile(using: str) -> ReconciliationReport:
-    """Commit each delivery reservation first; only the DCF ledger owns recovery."""
+    """Reserve deliveries durably before publishing; the DCF ledger owns reconciliation and recovery."""
     from .dispatch import DispatchExecutor, reserve_publications
 
     task = _publisher(using)

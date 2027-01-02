@@ -1,4 +1,8 @@
-"""Public API for django-cryptic-fields."""
+"""Public encryption APIs and lazily loaded Django fields.
+
+Importing the package does not configure Django, start maintenance jobs, or
+contact an encryption provider. Django fields require configured settings.
+"""
 
 from typing import TYPE_CHECKING
 

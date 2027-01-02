@@ -1,4 +1,4 @@
-"""Native async HTTP for Vault. Imported only on first asynchronous Transit operation."""
+"""Native asynchronous Vault HTTP transport, imported on the first async Transit operation."""
 
 from __future__ import annotations
 

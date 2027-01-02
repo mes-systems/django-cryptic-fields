@@ -1,7 +1,9 @@
-"""Bounded synchronous PostgreSQL maintenance with a durable fenced checkpoint.
+"""Run bounded PostgreSQL route migrations with durable checkpoints.
 
-The optional app's job, fence and target data must share one database. The
-runner counts a scan, not an inventory or permission to retire a key.
+Jobs, the singleton execution lease, and target rows share one database.
+The lease prevents an expired or superseded runner from committing. Each
+successful row replacement and its checkpoint commit together. Scan completion
+is not inventory completeness or permission to retire a key.
 """
 
 from __future__ import annotations
@@ -82,7 +84,7 @@ _COUNTERS = {
 
 
 class MigrationRunnerError(ConfigurationError):
-    """Sanitized operator or runner state error."""
+    """Sanitized operator or durable runner state error."""
 
 
 class _LeaseLost(Exception):
@@ -95,7 +97,12 @@ class _InvalidCursor(MigrationRunnerError):
 
 @dataclass(frozen=True, slots=True)
 class RunLimits:
-    """Cooperative budget; pace reservations, not hard provider-start timing."""
+    """Bound a synchronous scan by page size, row reservation rate, and duration.
+
+    rate_limit is reservations per second, not a hard provider request-start cap.
+    max_duration is a cooperative budget in seconds, not a provider timeout or
+    cancellation of an in-flight call.
+    """
 
     batch_size: int = 100
     rate_limit: int = 20
@@ -113,6 +120,12 @@ class RunLimits:
 
 @dataclass(frozen=True, slots=True)
 class JobReport:
+    """Persisted job state and cumulative counts of committed scan outcomes.
+
+    scan_finished indicates that the scan reached the end of its selected field;
+    it does not prove that the entire database or all writes are migrated.
+    """
+
     job_id: UUID
     state: str
     last_error: str | None
@@ -126,6 +139,12 @@ class JobReport:
 
 @dataclass(frozen=True, slots=True)
 class DryRunReport:
+    """Authenticated counts from a bounded read-only sample.
+
+    sample_limited indicates that the sample did not exhaust the selected rows.
+    No durable job or inventory proof is created.
+    """
+
     inspected: int
     needs_migration: int
     already_target: int
@@ -144,7 +163,7 @@ class _Claim:
 
 
 def parse_route(value: str) -> RouteIdentity:
-    """Parse a public logical route token, e.g. aes_256_gcm:writer:2."""
+    """Parse an exact logical route in suite:key-id:version format; reject malformed input."""
     match = _ROUTE_PATTERN.fullmatch(value) if type(value) is str and len(value) <= 107 else None
     if match is not None:
         name, key_id, version = match.groups()
@@ -202,7 +221,7 @@ def _scope(spec: RowMigration) -> models.Field:
 def make_spec(
     *, using: str, model_label: str, field_name: str, source: str, target: str
 ) -> RowMigration:
-    """Resolve public, explicit job identifiers to a local field and two routes."""
+    """Resolve explicit model, field, database alias, and logical routes into a local migration scope."""
     _db(using)
     if (
         type(model_label) is not str
@@ -280,13 +299,18 @@ def _create_or_find(spec: RowMigration, job_id: UUID | None, *, lock: bool = Fal
 
 
 def create_job(spec: RowMigration, *, job_id: UUID | None = None) -> JobReport:
-    """Create, or idempotently identify, a job with exactly this scope/routes."""
+    """Create or identify a durable job for the exact specified scope and routes.
+
+    Reusing a job ID with different scope or routes is rejected. Creating a job
+    does not execute a migration.
+    """
     _db(spec.using)
     _scope(spec)
     return _report(_create_or_find(spec, job_id))
 
 
 def status(using: str, job_id: UUID) -> JobReport:
+    """Return the persisted job state and counts for the selected database alias without starting a scan."""
     _db(using)
     return _report(_job(using, job_id))
 
@@ -432,14 +456,25 @@ def _control(
 
 
 def pause(using: str, job_id: UUID) -> JobReport:
+    """Prevent further commits for the job without reverting previously committed rows.
+
+    An already dispatched provider operation can finish. Retain the old lease
+    until its holder drains or expires so another runner cannot acquire it early.
+    """
     return _control(using, job_id, JobState.PAUSED)
 
 
 def cancel(using: str, job_id: UUID) -> JobReport:
+    """Stop further commits permanently; keep prior commits and do not interrupt already dispatched provider work."""
     return _control(using, job_id, JobState.CANCELLED)
 
 
 def resume(using: str, job_id: UUID) -> JobReport:
+    """Return a paused synchronous job to ready state at its durable checkpoint.
+
+    The call does not run the job or release a still-live prior claim. Resume a
+    scheduled background job through its existing executor instead.
+    """
     return _control(using, job_id, JobState.READY)
 
 
@@ -650,6 +685,11 @@ def _locked_dispatch_checkpoint(using: str, claim: _Claim) -> tuple[dict[str, st
     # The job LockRows must consume a lease row first (EXISTS), and the
     # outer projection samples the volatile clock only after both locks.
     # Keep timeout setup separate so it is in effect before either lock.
+    """Read the claim and checkpoint under the lease and job row locks.
+
+    Return the confirmed checkpoint and scope identity after sampling the database
+    clock under both locks. Provider operations run outside this transaction.
+    """
     connection = connections[using]
     quote = connection.ops.quote_name
     lease_table = quote(cast(Any, MigrationLease)._meta.db_table)
@@ -715,6 +755,11 @@ def _gate_dispatch(
     *,
     resolve: bool,
 ) -> bool:
+    """Check scope, checkpoint, lease, and remaining time before a provider phase.
+
+    A false result defers the operation. Refuse a changed scope or lost claim;
+    never hold the ledger locks during provider I/O.
+    """
     if monotonic() >= deadline:
         return False
     scope.check()
@@ -1172,7 +1217,11 @@ def _run_claimed(
 
 
 def run_job(using: str, job_id: UUID, *, limits: RunLimits = RunLimits()) -> JobReport:
-    """Run a bounded slice of an existing job; expired claims are recoverable."""
+    """Run a bounded slice of an existing synchronous job and return its durable report.
+
+    Use a configured PostgreSQL alias with idle autocommit. The runner resumes from
+    the stored checkpoint and can recover an expired claim. Resume a paused job explicitly. Terminal jobs require a new job ID.
+    """
     _db(using)
     if type(limits) is not RunLimits:
         raise MigrationRunnerError("Invalid migration run limits.")
@@ -1184,7 +1233,11 @@ def run_job(using: str, job_id: UUID, *, limits: RunLimits = RunLimits()) -> Job
 
 
 def dry_run(spec: RowMigration, *, limits: RunLimits = RunLimits()) -> DryRunReport:
-    """Inspect one bounded sample; do not create/reclaim a job or encrypt."""
+    """Authenticate and classify one bounded sample of the specified field.
+
+    A dry run may contact the configured provider but does not encrypt, change
+    rows, create or reclaim a durable job, or establish complete inventory.
+    """
     _db(spec.using)
     if type(limits) is not RunLimits:
         raise MigrationRunnerError("Invalid migration run limits.")

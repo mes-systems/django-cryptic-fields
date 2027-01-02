@@ -1,4 +1,4 @@
-"""Public exceptions. Applications should not put values or keys in their logs."""
+"""Public DCF errors. Do not log plaintext, ciphertext, keys, or credentials alongside them."""
 
 from collections.abc import Callable
 from enum import Enum
@@ -10,7 +10,7 @@ class CrypticFieldsError(Exception):
 
 
 class ConfigurationError(CrypticFieldsError):
-    """An encryption backend or registry is not configured correctly."""
+    """Invalid, unsupported, or unreadable encryption configuration or policy."""
 
 
 class BlindIndexCandidateLimitError(CrypticFieldsError):
@@ -18,7 +18,7 @@ class BlindIndexCandidateLimitError(CrypticFieldsError):
 
 
 class InvalidCiphertextError(CrypticFieldsError):
-    """Ciphertext is invalid or does not authenticate with the chosen backend."""
+    """Ciphertext is malformed or fails integrity, authentication, or domain validation for the selected backend."""
 
 
 class BackendUnavailableError(CrypticFieldsError):
@@ -26,7 +26,7 @@ class BackendUnavailableError(CrypticFieldsError):
 
 
 class RetryableTransportError(BackendUnavailableError):
-    """An optional remote backend reports a retryable transport failure."""
+    """A remote backend reports a retryable transport failure; the outcome can be uncertain."""
 
 
 class BatchFailureReason(str, Enum):
@@ -47,12 +47,12 @@ _BatchErrorFields: TypeAlias = tuple[tuple[int, ...], BatchFailureReason]
 
 
 class BatchOperationError(CrypticFieldsError):
-    """A batch returned no result; indices are zero-based in the input sequence.
+    """A batch failed without returning results; indices refer to the zero-based input positions.
 
-    Report confirmed failed positions when known, or unconfirmed positions from
-    an attempted operation otherwise. An empty tuple means no position could
-    be attributed, not that no work occurred. Omitted positions imply neither
-    success nor dispatch: a backend may have stopped before processing them.
+    Confirmed failed positions are reported when known; otherwise positions from
+    an unconfirmed attempt are reported. An empty index tuple means no position
+    could be attributed, not that no work occurred. An omitted index establishes
+    neither success nor dispatch.
     """
 
     def __init__(

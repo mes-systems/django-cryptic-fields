@@ -1,4 +1,4 @@
-"""Nonsecret delivery types shared by the optional migration executors."""
+"""Delivery identifiers and errors shared by the optional background migration executors."""
 
 from dataclasses import dataclass
 from uuid import UUID
@@ -6,6 +6,8 @@ from uuid import UUID
 
 @dataclass(frozen=True, slots=True)
 class ReconciliationReport:
+    """Reservation and publication counts, not broker delivery or completed row counts."""
+
     reserved: int
     published: int
     publication_uncertain: int

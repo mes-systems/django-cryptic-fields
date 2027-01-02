@@ -1,4 +1,4 @@
-"""Read-only authenticated inventory for explicitly declared DCF field scopes."""
+"""Inspect explicit field scopes in a bounded authenticated read-only inventory."""
 
 import json
 import re

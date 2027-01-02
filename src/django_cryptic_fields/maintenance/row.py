@@ -1,4 +1,4 @@
-"""Explicit logical-route migration for one PostgreSQL field value."""
+"""Authenticate and migrate one PostgreSQL field value between distinct logical envelope routes."""
 
 from __future__ import annotations
 
@@ -86,7 +86,7 @@ _PK_BYTES_MAX = 16 * 1024
 
 
 class RowOutcome(str, Enum):
-    """One bounded inspection or committed row migration observation."""
+    """Classify an inspection or migration result, including missing rows, conflicts, and policy changes."""
 
     NEEDS_MIGRATION = "needs_migration"
     MIGRATED = "migrated"
@@ -99,7 +99,7 @@ class RowOutcome(str, Enum):
 
 
 class MigrationStorageError(CrypticFieldsError):
-    """Sanitized database failure, without a SQL statement or bound values."""
+    """Sanitized database failure with a retryable flag; no SQL statement or bound values."""
 
     def __init__(self, *, retryable: bool = False) -> None:
         self.retryable = retryable
@@ -157,11 +157,11 @@ def _fields(
 
 @dataclass(frozen=True, slots=True, repr=False)
 class RowMigration:
-    """Explicit PostgreSQL scope and distinct logical envelope route identities.
+    """Specify one local PostgreSQL field and distinct source and target logical routes.
 
-    Construction only checks metadata. No database or resolver is accessed.
-    A logical route identity must never be rebound to different key material.
-    Native Vault version changes within one logical route are not supported.
+    Construction validates metadata only; it does not access the database or call
+    the resolver. Never rebind a logical route to different key material. Native
+    Vault key-version changes within the same logical route are not supported.
     """
 
     model: type[models.Model]
@@ -381,7 +381,11 @@ def _pk_signature(field: models.Field) -> tuple[object, ...]:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _BoundScope:
-    """One scan's application storage and policy, captured before any resolver."""
+    """Capture one scan's application storage and policy before invoking any resolver.
+
+    Recheck the original model, field metadata, connection, and policy across
+    callbacks and locks. Resolve and verify the binding outside ledger locks.
+    """
 
     spec: RowMigration
     model_label: str
@@ -725,10 +729,10 @@ def _validate_spec(spec: RowMigration, *, scope: _BoundScope | None = None) -> E
 
 
 def inspect_row(spec: RowMigration, pk: object) -> RowOutcome:
-    """Authenticate and classify one raw value without locking or writing.
+    """Authenticate and classify one PostgreSQL field value without writing or taking a row lock.
 
-    Crypto reads can contact the configured provider. This observation is
-    not a durability, inventory completeness or key-retirement proof.
+    Inspection may contact the encryption provider. A result is an observation of
+    one read, not proof of durable state, complete inventory, or safe key retirement.
     """
     storage = _storage(spec, pk)
     envelope = _configured_envelope(spec, storage.field, storage.db)
@@ -736,14 +740,15 @@ def inspect_row(spec: RowMigration, pk: object) -> RowOutcome:
 
 
 def migrate_row(spec: RowMigration, pk: object) -> RowOutcome:
-    """Move one value to the exact active logical route without stale overwrite.
+    """Migrate one field value to the exact active logical route without overwriting a concurrent change.
 
-    Use an autocommit maintenance connection. The operation reads and
-    prepares a replacement without a row lock; after locking it compares
-    actual raw storage to the previous observation. A concurrent change is
-    reported without committing a replacement. No batch, retry or key
-    retirement is performed. Application-owned triggers must not defer
-    changes to protected storage or primary keys from other tables.
+    Use an idle autocommit maintenance connection. Read and prepare the replacement
+    outside the row lock; after locking, compare the actual raw bytes with the
+    original observation. A changed existing raw value reports CONFLICT; a row
+    that disappears reports MISSING. Neither writes a replacement. Verify storage
+    after the write before accepting success. This
+    operation does not retry, batch, or retire a key. Application-owned triggers
+    must not defer changes to protected storage or primary keys from other tables.
     """
     return _migrate_row(spec, pk)
 
@@ -799,6 +804,13 @@ def _commit_prepared(
 ) -> RowOutcome:
     # The window runner still commits one exact row at a time through the
     # original CAS, post-trigger readback and ledger transaction.
+    """Commit the prepared replacement only if storage and policy still match.
+
+    Obtain the ledger lock through the optional runner hook before the data row
+    lock, compare the original raw value, write and verify actual storage, then
+    record the outcome in the same transaction. No provider operation runs under
+    these locks.
+    """
     if (prepared.outcome is RowOutcome.MIGRATED) != (prepared.replacement is not None):
         raise MigrationStorageError()
     if scope is None:

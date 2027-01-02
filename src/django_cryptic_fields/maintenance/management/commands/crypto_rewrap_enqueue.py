@@ -1,4 +1,4 @@
-"""Explicit opt-in operator command for durable DCF background maintenance."""
+"""Create, control, and reconcile durable background migration plans for an explicit executor."""
 
 from __future__ import annotations
 

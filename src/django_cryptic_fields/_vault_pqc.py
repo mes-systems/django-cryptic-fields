@@ -1,4 +1,4 @@
-"""Strict, operation-scoped Transit metadata checks. Never infer a version from a 404."""
+"""Verify strict Transit metadata for the current operation; never infer key versions from HTTP 404."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def _has_convergent_or_kdf(data: dict) -> bool:
 
 
 def approved_latest(data: object, key: str) -> int:
-    """Return a version to pin; the policy's original 'type' is NOT its latest type."""
+    """Return the approved latest native key version using latest_version_type, not the top-level type."""
     if (
         not isinstance(data, dict)
         or data.get("name") != key
@@ -92,7 +92,7 @@ def approve_rewrap_policy(data: dict[str, object], key: str, source: int, target
 
 
 def approve_version(data: object, key: str, version: int) -> None:
-    """Require the requested version, never trust cumulative capabilities or timestamps."""
+    """Approve the exact native version from authoritative type evidence, not capabilities or timestamps."""
     _version(version)
     if (
         not isinstance(data, dict)

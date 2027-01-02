@@ -1,4 +1,4 @@
-"""Versioned numeric payloads carried inside the authenticated field envelope."""
+"""Encode versioned typed numeric payloads inside authenticated field envelopes."""
 
 from __future__ import annotations
 

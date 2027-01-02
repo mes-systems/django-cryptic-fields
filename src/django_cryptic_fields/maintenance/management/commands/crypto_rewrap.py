@@ -1,4 +1,4 @@
-"""Explicit, resumable operator command for the DCF E.0 synchronous runner."""
+"""Run, inspect, pause, resume, or cancel a durable synchronous route migration."""
 
 from __future__ import annotations
 

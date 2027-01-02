@@ -1,4 +1,4 @@
-"""Fernet compatibility using the maintained cryptography implementation."""
+"""Fernet compatibility using the cryptography implementation; not a DCF envelope by itself."""
 
 from asyncio import to_thread
 from base64 import b64decode, urlsafe_b64encode
@@ -26,7 +26,7 @@ def _decode_canonical(value: bytes) -> bytes | None:
 
 
 class FernetBackend:
-    """A single explicit key and standard Fernet ciphertext (no project envelope)."""
+    """Encrypt and decrypt standard Fernet tokens with one explicit key."""
 
     __slots__ = ("_fernet",)
 
@@ -73,7 +73,7 @@ class FernetBackend:
             raise InvalidCiphertextError("Invalid Fernet ciphertext.")
 
     def decrypt(self, ciphertext: bytes) -> bytes:
-        """Reject invalid tokens without returning plaintext, empty values, or fallbacks."""
+        """Return plaintext for a valid token or raise InvalidCiphertextError; never try a fallback."""
         check_direct_backend(self, FernetBackend, InsecureFallbacks.FERNET)
         if not is_bytes(ciphertext):
             raise TypeError("Ciphertext must be bytes.")

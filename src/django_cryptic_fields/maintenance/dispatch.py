@@ -1,4 +1,8 @@
-"""Broker-independent durable dispatch. No publication or crypto under ledger locks."""
+"""Reserve durable background migration deliveries independently of a broker.
+
+The database owns retries, pacing, and progress. Publish outside the ledger
+transaction, and perform encryption outside ledger locks.
+"""
 
 from __future__ import annotations
 
@@ -41,7 +45,12 @@ _RUNNABLE = (JobState.READY, JobState.RUNNING)
 
 @dataclass(frozen=True, slots=True)
 class DispatchLimits:
-    """Immutable plan; every active plan shares the slowest rate and smallest cap."""
+    """Immutable background plan limits.
+
+    The database shares the strictest active reservation rate and smallest
+    outstanding delivery cap across its executors. The duration is a cooperative
+    slice budget in seconds.
+    """
 
     batch_size: int = 100
     rate_limit: int = 20
@@ -61,7 +70,7 @@ class DispatchLimits:
 
 @dataclass(frozen=True, slots=True)
 class Publication:
-    """The only identifiers that may be passed to the broker."""
+    """Reserved delivery identifiers: database alias, job UUID, and publication UUID; no field values or keys."""
 
     using: str
     job_id: UUID
@@ -80,7 +89,7 @@ def enqueue_job(
     job_id: UUID | None = None,
     executor: DispatchExecutor = DispatchExecutor.CELERY,
 ) -> runner.JobReport:
-    """Durably register a scoped job and its immutable publication executor."""
+    """Register a scoped job and its immutable background execution plan without publishing a task."""
     _validate_executor(executor)
     if type(spec) is not runner.RowMigration or type(limits) is not DispatchLimits:
         raise runner.MigrationRunnerError("Invalid background migration scope or limits.")
@@ -129,7 +138,7 @@ def enqueue_job(
 def resume_job(
     using: str, job_id: UUID, *, executor: DispatchExecutor = DispatchExecutor.CELERY
 ) -> runner.JobReport:
-    """Resume a paused job using its existing executor; earlier deliveries stay fenced."""
+    """Resume a paused job with its persisted executor; stale deliveries remain unable to claim it."""
     _validate_executor(executor)
     return runner._control(using, job_id, JobState.READY, executor=executor)
 
@@ -176,17 +185,17 @@ def _publish(
 def reserve_publications(
     using: str, *, executor: DispatchExecutor = DispatchExecutor.CELERY
 ) -> tuple[Publication, ...]:
-    """Commit a bounded set of publications for one executor, then send them.
+    """Commit a bounded set of delivery reservations for one executor and return their IDs.
 
-    The lease, pacing, capacity and admission circuit are shared across all
-    executors. Only the owning executor can allocate a new generation.
+    The caller publishes after this function returns. All executors share the
+    lease, pacing, capacity, and admission circuit. The owning executor alone can
+    allocate the next delivery generation.
 
-    There is no success mark from the broker: eventual consumption is evident
-    in the durable ledger. A failed/unknown publication or lost worker is
-    reconciled after a DB-clock cooldown, with a new generation and finite
-    attempt budget. Exhaustion stops new descriptors across this database
-    until explicitly addressed; existing descriptors can still reconcile.
-    Old deliveries are harmless, not recalled from the broker.
+    A broker acknowledgement is not progress. Failed or uncertain publication and
+    lost workers recover through the database-clock cooldown and finite attempt
+    budget. Exhaustion stops new descriptors across this database until explicitly
+    addressed; existing descriptors can still reconcile. Stale deliveries are
+    rejected, not recalled from the broker.
     """
     _validate_executor(executor)
     runner._db(using)
@@ -264,7 +273,12 @@ def process_batch(
     *,
     executor: DispatchExecutor = DispatchExecutor.CELERY,
 ) -> bool:
-    """Accept a current delivery only once and only on its persisted executor."""
+    """Consume a current, reserved delivery once on its persisted executor.
+
+    Return True when the delivery was accepted for execution, not when every row
+    was migrated. Return False for stale, inactive, or currently busy deliveries. Invalid
+    configuration raises. The persisted plan and checkpoint determine recovery.
+    """
     _validate_executor(executor)
     runner._db(using)
     runner._job_id(job_id)

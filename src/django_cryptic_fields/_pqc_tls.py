@@ -1,4 +1,4 @@
-"""Private, opt-in Vault transport policy; no custom handshake or key exchange."""
+"""Use provider-supported hybrid key exchange for strict Vault TLS; no custom handshake."""
 
 from __future__ import annotations
 
@@ -225,14 +225,14 @@ def _new_context(fallbacks: frozenset[InsecureFallbacks]) -> ssl.SSLContext:
 
 
 def require_strict_tls_support(fallbacks: frozenset[InsecureFallbacks] = frozenset()) -> None:
-    """Check local provider capabilities without I/O or loading trust material."""
+    """Verify required local TLS capabilities before connecting or loading trust material."""
     _new_context(fallbacks)
 
 
 def strict_tls_context(
     ca_bundle: str | None, fallbacks: frozenset[InsecureFallbacks] = frozenset()
 ) -> ssl.SSLContext:
-    """Use only the configured CA bundle (or certifi), never ambient trust/keys."""
+    """Build the strict context using the configured CA bundle or certifi, not ambient trust or keys."""
     ctx = _new_context(fallbacks)
     try:
         if ca_bundle is None:

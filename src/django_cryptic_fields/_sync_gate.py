@@ -1,4 +1,4 @@
-"""Admission for a sync backend shared by threads and asyncio loops."""
+"""Serialize calls to a shared synchronous backend from threads and asyncio event loops."""
 
 from collections import OrderedDict
 from collections.abc import Callable
@@ -52,7 +52,7 @@ class SyncGate:
                 self._async_offer.set_result(None)
 
     def withdraw(self, ready: Future[None]) -> None:
-        """Drop a queued/reserved call unless the backend dispatch already began."""
+        """Withdraw queued or reserved work unless the backend operation has already begun."""
         with self._lock:
             if self._running is ready:
                 return

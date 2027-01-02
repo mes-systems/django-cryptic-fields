@@ -1,7 +1,7 @@
-"""Explicit Celery adapter for durable PostgreSQL migration batches.
+"""Optional Celery adapter for durable PostgreSQL migration batches.
 
-Importing this module neither imports Celery nor sets up any Django models.
-The database, not the broker or result backend, owns retries and progress.
+Importing this module neither imports Celery nor sets up Django models.
+The database owns retries and progress, not the broker or result backend.
 """
 
 from __future__ import annotations
@@ -40,6 +40,8 @@ class CeleryMigrationError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class CeleryMigrationConfig:
+    """Explicit database alias and dedicated Celery maintenance queue."""
+
     database: str
     queue: str
 
@@ -59,7 +61,7 @@ def _celery_class() -> type[Celery]:
 
 
 def migration_config() -> CeleryMigrationConfig:
-    """Resolve the single explicitly designated database and dedicated queue."""
+    """Resolve the explicitly configured database and dedicated Celery queue; refuse invalid configuration."""
     database = getattr(settings, "DCF_MIGRATION_CELERY_DATABASE", None)
     queue = getattr(settings, "DCF_MIGRATION_CELERY_QUEUE", _DEFAULT_QUEUE)
     if type(database) is not str or _NAME.fullmatch(database) is None:
@@ -137,7 +139,7 @@ def _publish_transport(driver: str) -> dict[str, object]:
 
 
 def check_publisher(using: str) -> None:
-    """Validate opt-in configuration before creating a durable background job."""
+    """Validate the opted-in Celery publisher before creating a durable background job."""
     config = migration_config()
     if type(using) is not str or config.database != using:
         raise CeleryMigrationError("Select exactly the configured DCF Celery database alias.")
@@ -182,10 +184,11 @@ def _publish(app: Celery, queue: str, publication: Publication) -> None:
 
 
 def reconcile(using: str) -> ReconciliationReport:
-    """Reserve durable publications, then send once outside the DB transaction.
+    """Commit each delivery reservation, then publish once to the configured Celery queue.
 
-    A normal return from send_task is not proof of delivery. Both a crash
-    before publish and uncertain success recover through the same DB protocol.
+    A successful send_task() return does not prove delivery or migration progress.
+    A crash before publication and uncertain publication both recover through the
+    same durable database reconciliation protocol.
     """
     from .dispatch import reserve_publications
 
@@ -251,7 +254,7 @@ def _registered(app: Celery, queue: str) -> bool:
 
 
 def register_migration_tasks(app: Celery) -> None:
-    """Register the app-local batch task without starting a worker or scheduler."""
+    """Register the migration task on the selected Celery app without starting workers or a scheduler."""
     if not isinstance(app, _celery_class()):
         raise CeleryMigrationError("Register DCF tasks on an explicit Celery application.")
     _validate_app(app)

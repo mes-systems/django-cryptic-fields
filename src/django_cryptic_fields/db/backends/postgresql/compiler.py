@@ -1,4 +1,4 @@
-"""Use Django's PostgreSQL compilers, batching only at verified field seams."""
+"""Batch encrypted conversions at verified PostgreSQL compiler boundaries."""
 
 from __future__ import annotations
 
@@ -119,6 +119,8 @@ def _read_chunks(
 
 
 class SQLCompiler(PostgreSQLCompiler):
+    """Batch supported encrypted field reads within actual Django fetch boundaries."""
+
     def results_iter(
         self,
         results=None,
@@ -232,6 +234,8 @@ class _DeferredWrite:
 
 
 class SQLInsertCompiler(PostgreSQLInsertCompiler):
+    """Batch supported literal inserts while preserving upstream SQL assembly."""
+
     _dcf_bindings: dict[int, _WriteBinding] | None = None
 
     def as_sql(self):

@@ -1,4 +1,4 @@
-"""The opt-in DCF application policy, not a cryptographic certification."""
+"""Resolve and enforce the opt-in DCF application policy, not cryptographic certification."""
 
 import os
 import sys
@@ -9,10 +9,10 @@ from .errors import ConfigurationError
 
 
 class InsecureFallbacks(Enum):
-    """Explicit, independent exceptions to the opt-in application policy.
+    """Explicit exceptions to individual checks in the opt-in application policy.
 
-    These values are configuration objects, not strings or capability promises.
-    The TLS-only exceptions never authorize a local encryption backend.
+    Configure enum members, not strings. An exception relaxes only its named
+    check; a TLS exception does not authorize local encryption backends.
     """
 
     AES_128_GCM = "aes_128_gcm"
@@ -25,7 +25,11 @@ class InsecureFallbacks(Enum):
 
 
 def resolve_pqc_policy() -> tuple[bool, frozenset[InsecureFallbacks]]:
-    """Resolve on use: standalone code and a plain package import need no Django setup."""
+    """Resolve the current Django policy on use, without requiring Django in standalone mode.
+
+    Return the enabled flag and the exact accepted exceptions. Refuse unreadable
+    or malformed active settings rather than treating them as disabled.
+    """
     module = os.environ.get("DJANGO_SETTINGS_MODULE")
     if module is None and "django.conf" not in sys.modules:
         return False, frozenset()
@@ -93,7 +97,7 @@ def check_direct_backend(
 
 
 def check_strict_routes(backends: Iterable[object]) -> None:
-    """Check all *trusted* routes, including inactive envelope readers, without I/O."""
+    """Check all trusted routes, including inactive readers, without contacting providers."""
     from ._envelope import EnvelopeBackend
     from .aead import AESGCMBackend
     from .fernet import FernetBackend

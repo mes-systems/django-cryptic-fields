@@ -1,9 +1,8 @@
-"""Local classical compatibility only: short RSAES-OAEP and one compact JWE profile.
+"""Local classical RSA compatibility: short RSAES-OAEP and a fixed compact JWE profile.
 
-Public-key encryption authenticates neither the sender nor the origin of a new
-record. Anyone with the recipient's public key can create a valid ciphertext.
-Use dedicated keys for each suite and a trusted write path. No Vault or JOSE
-algorithm discovery; RSA is never admitted under DCF's strict PQC policy.
+Anyone with the public key can create ciphertext; neither scheme authenticates
+its sender. Use dedicated keys per suite and a trusted write path. DCF does not
+discover algorithms from ciphertext or Vault, and strict DCF PQC policy refuses RSA.
 """
 
 import base64
@@ -118,10 +117,10 @@ def _for_reading(key: rsa.RSAPrivateKey) -> rsa.RSAPublicKey:
 
 
 class RSAOAEPEncryptor(_Writer):
-    """Public-only short-message RSAES-OAEP with SHA256/MGF1-SHA256 and DCF label.
+    """Encrypt short messages with RSAES-OAEP, SHA-256, MGF1-SHA256, and the DCF label.
 
-    The native plaintext limit is modulus bytes minus 66. Never splits a message
-    into blocks or switches schemes. Not a general field-envelope suite.
+    The plaintext limit is modulus bytes minus 66. This encrypt-only API does not
+    split messages, switch schemes, or support general field envelopes.
     """
 
     __slots__ = ()
@@ -138,7 +137,7 @@ class RSAOAEPEncryptor(_Writer):
 
 @dataclass(frozen=True, slots=True, init=False, repr=False, eq=False)
 class RSAOAEPBackend(RSAOAEPEncryptor, _Reader):
-    """Short-message RSA public writer and private reader, not sender authentication."""
+    """Encrypt short messages and decrypt with the matching RSA private key; no sender authentication."""
 
     _private: rsa.RSAPrivateKey
 
@@ -161,7 +160,7 @@ class RSAOAEPBackend(RSAOAEPEncryptor, _Reader):
 
 
 class RSAOAEP256AESGCMEncryptor(_Writer):
-    """Public-only single-recipient compact JWE; a new CEK and IV for each value."""
+    """Encrypt a single-recipient compact JWE using a fresh content-encryption key and IV per value."""
 
     __slots__ = ()
 
@@ -212,7 +211,7 @@ class RSAOAEP256AESGCMEncryptor(_Writer):
 
 @dataclass(frozen=True, slots=True, init=False, repr=False, eq=False)
 class RSAOAEP256AESGCMBackend(RSAOAEP256AESGCMEncryptor, _Reader):
-    """Local compact JWE reader/writer; refuses all but the fixed native profile."""
+    """Read and write compact JWE using the fixed RSA-OAEP-256 and AES-256-GCM profile only."""
 
     _private: rsa.RSAPrivateKey
 

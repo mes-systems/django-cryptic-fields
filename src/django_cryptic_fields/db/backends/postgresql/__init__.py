@@ -1,1 +1,1 @@
-"""Opt-in batch conversion for Django's PostgreSQL backend."""
+"""Opt-in Django PostgreSQL backend for bounded encrypted field conversion batches."""

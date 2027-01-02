@@ -1,1 +1,1 @@
-"""Opt-in Django maintenance operations; importing this app starts no jobs."""
+"""Opt-in Django rewrap and inventory operations. Importing the package starts no jobs."""

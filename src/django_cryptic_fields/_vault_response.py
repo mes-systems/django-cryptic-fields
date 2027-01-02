@@ -1,4 +1,4 @@
-"""Shared response vocabulary and successful-envelope validation for Vault."""
+"""Validate Vault response envelopes and classify sanitized response errors."""
 
 RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
 
