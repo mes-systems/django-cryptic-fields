@@ -1,0 +1,45 @@
+{
+  "baseline_commit": "da7c450cf3de0686b7090d71f02e481199fa9bee8110da653a8b57c33a92861b",
+  "baseline_package_files_verified": 59,
+  "baseline_tree": "5b50133879488a42ac2a9b0887975e899d98da411ec6ecc14277944f9ffc1b55",
+  "baseline_wheel_sha256": "9feb68c3c03791e30acfdb6a3ada5d172a6ccada20c1eae7b3cd303731f1408a",
+  "cargo": "1.101.0 (6b5fa4792 2026-12-16)",
+  "cargo_lock_sha256": "97f6b5532662189ae8c54c09ad5459b3ec8daff7ca62b8074c50eb0edf4a3bf1",
+  "cpu_affinity_count": 4,
+  "cpu_features_available": {
+    "aes": true,
+    "avx2": true,
+    "pclmulqdq": true
+  },
+  "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+  "dependency_versions": {
+    "Django": "6.1.4",
+    "asgiref": "3.14.0",
+    "build": "1.6.1",
+    "cffi": "2.1.1",
+    "cryptography": "51.0.1",
+    "dcf-native-aes-research": "0.1.0",
+    "django-cryptic-fields": "0.1.0.dev0",
+    "maturin": "1.17.3",
+    "packaging": "26.4",
+    "pycparser": "3.13",
+    "pyproject_hooks": "1.3.3",
+    "setuptools": "84.2.1",
+    "sqlparse": "0.6.1"
+  },
+  "libc": [
+    "glibc",
+    "2.41"
+  ],
+  "native_measured_wheel_sha256": "1cc389c0d9d00aa83cd655384fff11b879ab15d5ee77c4ba8d17ce48ffa8d5a4",
+  "platform": "Linux/x86_64",
+  "pyca_openssl": "OpenSSL 4.1.1 1 Dec 2026",
+  "python": "3.15.3",
+  "python_openssl": "OpenSSL 3.5.10 1 Dec 2026",
+  "rustc": "1.101.0 (4fe83d837 2026-12-22)",
+  "scope": "Isolated Linux x86-64 GIL-enabled CPython 3.15.3 release build; no platform portability claim, no production data/services.",
+  "workers_tested": [
+    1,
+    4
+  ]
+}

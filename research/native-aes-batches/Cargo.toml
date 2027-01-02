@@ -1,0 +1,16 @@
+[package]
+name = "dcf-native-aes-research"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+
+[lib]
+name = "dcf_native_aes_research"
+crate-type = ["cdylib"]
+
+[dependencies]
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+getrandom = "=0.3.4"
+pyo3 = { version = "=0.29.3", features = ["extension-module"] }
+zeroize = "=1.8.2"
