@@ -492,23 +492,40 @@ class _EncryptedField(models.Field, Generic[_T]):
         blind_keyring: BlindIndexKeyring | None,
         /,
     ) -> bytes:
-        return envelope.encrypt(
-            self._encode_payload(plaintext, envelope._limits.max_plaintext_bytes)
-        )
+        prefix, payload = self._prepare_storage(plaintext, envelope, blind_keyring)
+        return self._finish_storage(prefix, envelope.encrypt(payload), envelope)
+
+    def _prepare_storage(
+        self, plaintext: _T, envelope: EnvelopeBackend, blind_keyring: BlindIndexKeyring | None
+    ) -> tuple[bytes, bytes]:
+        return b"", self._encode_payload(plaintext, envelope._limits.max_plaintext_bytes)
+
+    @staticmethod
+    def _finish_storage(prefix: bytes, token: bytes, envelope: EnvelopeBackend) -> bytes:
+        if not prefix:
+            return token
+        if len(token) + len(prefix) > envelope._limits.max_token_bytes:
+            raise ValueError("Blind indexed token exceeds DCF field byte limit.")
+        return prefix + token
+
+    def _split_storage(self, value: bytes, envelope: EnvelopeBackend) -> tuple[bytes, bytes]:
+        return b"", value
+
+    @staticmethod
+    def _verify_storage(prefix: bytes, payload: bytes) -> bytes:
+        if prefix and not compare_digest(prefix, payload[: len(prefix)]):
+            raise InvalidCiphertextError(_INVALID_STORAGE)
+        return payload[len(prefix) :]
 
     def _decrypt_storage(self, value: bytes, envelope: EnvelopeBackend) -> bytes:
-        return envelope.decrypt(value)
+        prefix, token = self._split_storage(value, envelope)
+        return self._verify_storage(prefix, envelope.decrypt(token))
 
-    def from_db_value(
-        self, value: object, expression: object, connection: BaseDatabaseWrapper
-    ) -> _T | None:
-        if value is None:
-            # Outer joins can return SQL NULL even for a non-nullable column.
-            return None
-        _require_storage(connection)
+    def _check_storage_type(self, value: object) -> None:
         if type(value) is not bytes and type(value) is not memoryview:
             raise InvalidCiphertextError(self._invalid_storage)
-        envelope = _resolve_envelope(self.policy, self.purpose)
+
+    def _storage_bytes(self, value: bytes | memoryview, envelope: EnvelopeBackend) -> bytes:
         if type(value) is memoryview:
             if (
                 value.ndim != 1
@@ -517,13 +534,30 @@ class _EncryptedField(models.Field, Generic[_T]):
                 or value.nbytes > envelope._limits.max_token_bytes
             ):
                 raise InvalidCiphertextError(self._invalid_storage)
-            value = value.tobytes()
-        payload = self._decrypt_storage(value, envelope)
+            return value.tobytes()
+        return value
+
+    def _decode_storage_payload(self, payload: bytes) -> _T:
         try:
             return self._prepare_plaintext(self._decode_payload(payload))
         except (TypeError, ValueError):
             pass
         raise InvalidCiphertextError(self._invalid_storage)
+
+    def _read_storage(self, value: bytes | memoryview, envelope: EnvelopeBackend) -> _T:
+        storage = self._storage_bytes(value, envelope)
+        return self._decode_storage_payload(self._decrypt_storage(storage, envelope))
+
+    def from_db_value(
+        self, value: object, expression: object, connection: BaseDatabaseWrapper
+    ) -> _T | None:
+        if value is None:
+            # Outer joins can return SQL NULL even for a non-nullable column.
+            return None
+        _require_storage(connection)
+        self._check_storage_type(value)
+        envelope = _resolve_envelope(self.policy, self.purpose)
+        return self._read_storage(cast("bytes | memoryview", value), envelope)
 
     def value_to_string(self, obj: models.Model) -> str:
         raise TypeError("DCF encrypted fields cannot be serialized as Django fixture values.")
@@ -574,16 +608,12 @@ class _EncryptedStringField(_EncryptedField[str]):
         payload = self._encode_payload(text, _MAX_CODEC_BYTES - _PREFIX_BYTES)
         return _normalize(payload[len(_TEXT_V1) :], mode)
 
-    def _encrypt_storage(
-        self,
-        plaintext: str,
-        envelope: EnvelopeBackend,
-        blind_keyring: BlindIndexKeyring | None,
-        /,
-    ) -> bytes:
+    def _prepare_storage(
+        self, plaintext: str, envelope: EnvelopeBackend, blind_keyring: BlindIndexKeyring | None
+    ) -> tuple[bytes, bytes]:
         mode = self.blind_index
         if mode is None:
-            return super()._encrypt_storage(plaintext, envelope, blind_keyring)
+            return super()._prepare_storage(plaintext, envelope, blind_keyring)
         payload = self._encode_payload(
             plaintext, envelope._limits.max_plaintext_bytes - _PREFIX_BYTES
         )
@@ -593,22 +623,15 @@ class _EncryptedStringField(_EncryptedField[str]):
             mode,
             _normalize(payload[len(_TEXT_V1) :], mode),
         )
-        token = envelope.encrypt(prefix + payload)
-        if len(token) + _PREFIX_BYTES > envelope._limits.max_token_bytes:
-            raise ValueError("Blind indexed token exceeds DCF field byte limit.")
-        return prefix + token
+        return prefix, prefix + payload
 
-    def _decrypt_storage(self, value: bytes, envelope: EnvelopeBackend) -> bytes:
+    def _split_storage(self, value: bytes, envelope: EnvelopeBackend) -> tuple[bytes, bytes]:
         mode = self.blind_index
         if mode is None:
-            return super()._decrypt_storage(value, envelope)
+            return super()._split_storage(value, envelope)
         if len(value) > envelope._limits.max_token_bytes or not _is_normalization(mode):
             raise InvalidCiphertextError(_INVALID_STORAGE)
-        prefix, token = _split_indexed(value, mode)
-        payload = envelope.decrypt(token)
-        if not compare_digest(prefix, payload[:_PREFIX_BYTES]):
-            raise InvalidCiphertextError(_INVALID_STORAGE)
-        return payload[_PREFIX_BYTES:]
+        return _split_indexed(value, mode)
 
     def to_python(self, value: object) -> str | None:
         # Preserve text's model-level validation contract.

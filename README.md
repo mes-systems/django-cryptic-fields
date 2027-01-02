@@ -840,14 +840,75 @@ still apply.
   fields may fail. Non-null raw fixture writes are rejected. Use verified
   database ciphertext backups and separate recovery material instead.
 
-The installed-wheel PostgreSQL gate uses the local AES envelope and real ORM
-I/O. The existing live Vault TLS job also exercises `EncryptedTextField` writes
-and reads on a disposable SQLite database with strict PQC policy, an approved AES-256
-Transit key and a rejected AES-128 Transit key (no encryption or DB write
-on refusal). This does not establish a combined PostgreSQL/Vault deployment
-proof, historical Vault version availability, or all provider profiles; verify
-the intended configuration before use. No automatic legacy adoption,
-re-encryption, or key retirement is performed by field hooks.
+Installed-wheel tests exercise both PostgreSQL engines with real ORM I/O and
+local AES envelopes. A disposable PostgreSQL/Vault test also exercises the
+opt-in batch engine with strict TLS and an approved AES-256 Transit key. The
+SQLite Vault job verifies that an unapproved AES-128 key is refused without
+encryption or a database write. These fixtures do not establish historical
+Vault version availability or prove every provider profile; verify the intended
+configuration before use. Field hooks do not adopt, re-encrypt or retire old
+data automatically.
+
+### Opt-in PostgreSQL ORM batches
+
+For a PostgreSQL alias, keep your Django driver and connection settings but
+set `ENGINE` to `"django_cryptic_fields.db.backends.postgresql"`. No manager,
+query changes, migrations, or Rust bindings are required. The standard Django
+PostgreSQL engine and SQLite keep the original scalar field behavior. A project
+can opt in on one alias first; switching engines does not change stored bytes.
+
+```python
+DATABASES["default"]["ENGINE"] = "django_cryptic_fields.db.backends.postgresql"
+
+notes = list(Note.objects.only("id", "body").order_by("id"))
+for body in Note.objects.order_by("id").values_list("body", flat=True).iterator(chunk_size=64):
+    process(body)
+
+Note.objects.bulk_create([Note(subject="a", body=""), Note(subject="b", body=None)])
+```
+
+- Ordinary reads batch direct columns with DCF's built-in converters. Routine
+  unconverted PostgreSQL columns and plain Django JSON with its default decoder
+  can appear in the same projection. An unknown converter or expression
+  conversion anywhere in the projection leaves that read on Django's scalar
+  path, including app-defined converters and custom DCF field subclasses.
+  RawQuerySet conversion also remains scalar. Normal caching, deferred loads, prefetching, async ORM, NULL and empty-value
+  semantics remain Django's. Async ORM still uses synchronous crypto in
+  Django's worker thread; it does not switch Vault to native async I/O.
+- Within one Django bulk INSERT, DCF prepares each logical value when Django
+  calls its field hook, then encrypts before supplying PostgreSQL parameters.
+  PostgreSQL still owns SQL batching, RETURNING, conflict handling and
+  transactions. A failed statement writes no partial rows, but completed
+  crypto calls are not rolled back. Django still holds the full statement's
+  values; pass `batch_size` to `bulk_create` when you need to limit that
+  buffering. This does not add support for non-null `update`, `bulk_update`,
+  expressions, or raw fixture writes.
+- DCF automatically uses the configured routes' native synchronous batch
+  capability. A scalar-only active writer or envelope with no native batch
+  reader stays scalar; the standard local backends need not pay the batch
+  preparation cost. Vault Transit can reduce provider requests. Installing
+  this engine alone does not promise faster local encryption.
+- ORM groups take at most 128 items and 8 MiB of input and bounded output,
+  or less when the envelope or provider is stricter. Reads also cap buffered
+  rows by the actual Django fetch boundary and requested iterator chunk size,
+  and measure the stored byte lengths; a large scalar-valid value can be
+  processed on its own. Vault groups use conservative output bounds and may
+  be smaller. A failed DCF conversion publishes no results from its DCF read
+  chunk, although earlier iterator chunks may already have been returned.
+  Ordinary stock conversions remain lazy and run row by row.
+  Invalid authenticated data still
+  raises `InvalidCiphertextError` when the failure is identified as such.
+  Known backend or retryable transport failures retain their field error
+  classes; unknown native outcomes may raise `BatchOperationError`. No
+  automatic scalar replay is attempted after dispatch.
+- The envelope resolver must return a stable binding for a field throughout
+  each bounded preparation group. A read chunk or up to 128 successive
+  non-null insert preparations for one field may reuse the same envelope
+  snapshot; scalar-only insert writers retain their per-row resolution.
+  Do not rely on per-row resolver calls to choose a tenant or rotate
+  a key. Configure trusted read routes and rotate between operations. The
+  envelope still authenticates each value and applies its current policy;
+  opting in does not relax PQC, key routing, or blind-index verification.
 
 ### Opt-in blind equality for text fields
 
@@ -1724,7 +1785,9 @@ own token. On SecretID rotation, replace the profile and close the old pool;
 do not log or serialize profiles or credentials.
 
 **Not included:** automatic token renewal, active-node redirects, mTLS, derived
-keys, native rewrap of DCF field envelopes, automatic key retirement or ORM batching.
+keys, native rewrap of DCF field envelopes, or automatic key retirement.
+ORM batching is available only through the opt-in PostgreSQL engine described
+above; the standard engine continues using scalar field hooks.
 
 The Vault integration workflow runs installed-wheel single and batch Transit
 checks, native rewrap with a restricted ACL, and AppRole checks on a disposable TLS loopback server. Local unittest discovery still skips this

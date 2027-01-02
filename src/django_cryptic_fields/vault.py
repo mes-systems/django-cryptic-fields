@@ -621,6 +621,19 @@ class VaultTransitBackend:
         if not _is_native_token(ciphertext):
             raise InvalidCiphertextError("Invalid Vault ciphertext format.")
 
+    def _envelope_batch_item_bound(self, length: int, index: int, *, encrypt: bool) -> int | None:
+        from ._vault_batch import item_response_bound
+
+        # Strict encrypt pins a version after reading metadata. Allow for the
+        # longest admissible version even though preflight performs no I/O.
+        return item_response_bound(
+            length,
+            index,
+            self._max_batch_bytes,
+            "encrypt" if encrypt else "decrypt",
+            2**31 - 1 if encrypt and self._profile._strict_pqc else None,
+        )
+
     def _preflight_envelope_batch(self, values: tuple[bytes, ...], *, encrypt: bool) -> None:
         from ._vault_batch import preflight
 

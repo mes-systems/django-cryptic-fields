@@ -1,6 +1,6 @@
 """Public Django-field behavior, isolated from the bytes/Vault test settings.
 
-Run this file with ``python -I ... sqlite`` or ``python -I ... postgresql``.
+Run this file with ``python -I ... sqlite|postgresql|postgresql-batch``.
 The PostgreSQL command requires a disposable loopback database; it never
 falls back to SQLite or skips if the service or driver is missing.
 """
@@ -1643,14 +1643,18 @@ def load_tests(loader, _suite, _pattern):
 
 def _run(mode: str) -> int:
     with tempfile.TemporaryDirectory(prefix="dcf-orm-contract-") as directory:
-        if mode == "postgresql":
+        if mode in {"postgresql", "postgresql-batch"}:
             # Never read the default application's database URL or credentials.
             # The caller selects the port of a deliberately provisioned fixture.
             port = int(os.environ["DCF_TEST_POSTGRES_PORT"])
             if not 1024 <= port <= 65535:
                 raise ValueError("Expected disposable PostgreSQL fixture port.")
             database = {
-                "ENGINE": "django.db.backends.postgresql",
+                "ENGINE": (
+                    "django_cryptic_fields.db.backends.postgresql"
+                    if mode == "postgresql-batch"
+                    else "django.db.backends.postgresql"
+                ),
                 "HOST": "127.0.0.1",
                 "PORT": port,
                 "NAME": _PG_DATABASE,
@@ -1664,7 +1668,7 @@ def _run(mode: str) -> int:
                 "NAME": str(Path(directory) / "fields.sqlite3"),
             }
         else:
-            raise ValueError("Expected sqlite or postgresql.")
+            raise ValueError("Expected sqlite, postgresql, or postgresql-batch.")
 
         class ContractApp(AppConfig):
             name = _APP
@@ -1685,7 +1689,7 @@ def _run(mode: str) -> int:
         )
         django.setup()
         try:
-            if mode == "postgresql":
+            if mode in {"postgresql", "postgresql-batch"}:
                 with db.connection.cursor() as cursor:
                     cursor.execute("SELECT current_database(), current_user, inet_server_port()")
                     if cursor.fetchone() != (_PG_DATABASE, _PG_DATABASE, 5432):

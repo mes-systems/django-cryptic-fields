@@ -235,6 +235,11 @@ class BackendRegistry:
             raise ConfigurationError("The requested backend is not configured.")
         return self._backends[name]
 
+    def _has_native_sync_batch(self, alias: str) -> bool:
+        # Capability inspection of an alias already validated by its trusted
+        # envelope binding. Actual operations still resolve and enforce policy.
+        return _has_sync_batch(self._backends[alias])
+
     def encrypt(self, plaintext: bytes, *, backend: str | None = None) -> bytes:
         """Encrypt bytes using the chosen backend; a failure is not retried elsewhere."""
         if not is_bytes(plaintext):

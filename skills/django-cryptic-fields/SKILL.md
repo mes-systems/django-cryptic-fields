@@ -114,9 +114,9 @@ the default branch matches it.
   provider bodies or captured local variables. Do not write a partial result or
   automatically replay an uncertain batch. Keep storage transactions and
   resumption policy separate.
-- Use this API in explicit application jobs. Do not promise automatic ORM
-  grouping or substitute decryption plus encryption for native rewrap.
-  See README § **Explicit batches** for a worked example.
+- Use this API in explicit application jobs. Do not assume ORM batching on
+  the default database engine or substitute decryption plus encryption for
+  native rewrap. See README § **Explicit batches** for a worked example.
 
 ## Change a field or query
 
@@ -132,10 +132,19 @@ the default branch matches it.
   Do not cast an existing plaintext column to an encrypted field via AlterField;
   add a new nullable encrypted column, backfill, and verify. A Django field
   cannot prevent arbitrary SQL. Treat authenticated empty values
-  and SQL NULL separately. Django async ORM uses synchronous field hooks; don't
-  promise native async I/O or automatic batches. Verify real PostgreSQL and
-  provider evidence before deployment; `dumpdata` is not a ciphertext backup,
-  and fixture restore can clear omitted nullable encrypted fields.
+  and SQL NULL separately. Django async ORM uses synchronous field hooks; do not
+  promise native async provider I/O. Verify real PostgreSQL and provider evidence
+  before deployment; `dumpdata` is not a ciphertext backup, and fixture restore
+  can clear omitted nullable encrypted fields.
+- When the installed version documents it, opt in per PostgreSQL alias with
+  `ENGINE="django_cryptic_fields.db.backends.postgresql"` for ordinary ORM
+  batches. Keep managers and migrations unchanged. Unknown conversion
+  pipelines remain scalar, as do reads on the stock backend; native sync
+  batch capability determines the benefit. Keep the resolver
+  stable per field for a bounded group; batching does not enable expressions,
+  non-null bulk updates, or raw writes. Configure `bulk_create(batch_size=...)`
+  separately to bound Django's statement buffering. Do not retry failed native
+  batches as scalars. See README § **Opt-in PostgreSQL ORM batches**.
 - For opted-in blind text indexes, use a separately provisioned 32-byte HMAC
   keyring and an explicit normalization policy. Keep equality authorization in
   an ordinary row-filtered queryset (no ranking, grouping or distinct-on) and
