@@ -211,8 +211,9 @@ def prepare(root, ctx, destination):
         shutil.copyfile(root / "dist" / filename, destination / filename)
         for kind in PREDICATES:
             _, name = proof_names(filename, kind)
-            (destination / name).write_text(proofs[(filename, kind)].model_dump_json())
+            shutil.copyfile(root / "proofs" / name, destination / name)
     verify_publication(root, ctx, destination, proofs)
+    return proofs
 
 
 def verify_publication(root, ctx, destination, proofs):
@@ -229,7 +230,11 @@ def verify_publication(root, ctx, destination, proofs):
         require(Distribution.from_file(file).digest == item["sha256"], "publication bytes changed")
         for kind in PREDICATES:
             _, name = proof_names(filename, kind)
-            sidecar = Attestation.model_validate(strict_json((destination / name).read_bytes()))
+            raw = (destination / name).read_bytes()
+            require(
+                raw == (root / "proofs" / name).read_bytes(), "publication sidecar bytes changed"
+            )
+            sidecar = Attestation.model_validate(strict_json(raw))
             require(sidecar == proofs[(filename, kind)], "publication sidecar changed")
 
 

@@ -20,6 +20,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: dcf-release-${{ inputs.target }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   DCF_RELEASE_TARGET: ${{ inputs.target }}
 
@@ -56,7 +60,7 @@ jobs:
           python-version: '3.13'
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: '0.13.15'
+          version: '0.14.0'
           enable-cache: false
       - name: Require exact reviewed version and existing protected environments
         id: gate
@@ -92,7 +96,7 @@ jobs:
           python-version: '3.13'
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: '0.13.15'
+          version: '0.14.0'
           enable-cache: false
       - name: Build once and install hash-pinned verification tooling
         id: manifest
@@ -175,7 +179,7 @@ jobs:
       artifact-id: ${{ needs.build.outputs.artifact-id }}
       release-target: ${{ inputs.target }}
 
-  publish:
+  prepare-publication:
     needs: [preflight, build, test-release-bytes, test-postgresql, test-vault-compatibility, test-vault-integration]
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.publish &&
@@ -184,9 +188,8 @@ jobs:
     runs-on: ubuntu-latest
     environment: ${{ needs.preflight.outputs.publisher-environment }}
     timeout-minutes: 20
-    concurrency:
-      group: dcf-release-${{ inputs.target }}-${{ github.ref }}
-      cancel-in-progress: false
+    outputs:
+      prepared-id: ${{ steps.prepared.outputs.artifact-id }}
     permissions:
       contents: read
       actions: read
@@ -204,7 +207,7 @@ jobs:
           python-version: '3.13'
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: '0.13.15'
+          version: '0.14.0'
           enable-cache: false
       - name: Require immutable artifact ID
         env:
@@ -257,7 +260,18 @@ jobs:
           "$py" scripts/release/attestations.py record publish "$WHEEL" "$WHEEL_BUNDLE"
           "$py" scripts/release/attestations.py record publish "$SDIST" "$SDIST_BUNDLE"
           "$py" scripts/release/attestations.py prepare publication
-      - name: Recheck current source gates and publish only verified original files
+      - name: Retain immutable prepared production distributions and original signed proofs
+        if: inputs.target == 'pypi'
+        id: prepared
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prepared-production-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-artifacts/
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: false
+      - name: Recheck current source gates and publish only verified original files to TestPyPI
+        if: inputs.target == 'testpypi'
         env:
           GH_TOKEN: ${{ github.token }}
           WHEEL: ${{ steps.manifest.outputs.wheel }}
@@ -271,12 +285,13 @@ jobs:
           "$RUNNER_TEMP/release-tools/bin/python" scripts/release/preflight.py
           unset GH_TOKEN
           bash scripts/release/publish.sh publish publication "$WHEEL" "$SDIST"
-      - name: Verify PyPI Integrity API and downloaded distribution bytes
+      - name: Verify TestPyPI Integrity API and downloaded distribution bytes
+        if: inputs.target == 'testpypi'
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/release-tools/bin/python" scripts/release/registry.py registry-evidence
-      - name: Retain signed proof and registry verification evidence
-        if: always()
+      - name: Retain TestPyPI signed proof and registry verification evidence
+        if: always() && inputs.target == 'testpypi'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: publication-evidence-${{ inputs.target }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -284,5 +299,90 @@ jobs:
             release-artifacts/manifest.json
             release-artifacts/proofs/
             registry-evidence/
+          if-no-files-found: error
+          retention-days: 90
+
+  publish-production:
+    needs: [preflight, prepare-publication]
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.target == 'pypi' &&
+      inputs.publish && vars.DCF_RELEASE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: ${{ needs.preflight.outputs.publisher-environment }}
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+      deployments: read
+      attestations: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.14.0'
+          enable-cache: false
+      - name: Install checksum-pinned native GitHub release verifier
+        run: |
+          set -euo pipefail
+          directory="$RUNNER_TEMP/gh-release-cli"
+          mkdir -m 700 "$directory"
+          archive="$directory/gh_2.108.0_linux_amd64.tar.gz"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --connect-timeout 15 --max-time 120 \
+            'https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_linux_amd64.tar.gz' \
+            -o "$archive"
+          printf '%s  %s\n' '09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e' "$archive" | sha256sum --check --strict
+          tar --extract --gzip --no-same-owner --no-same-permissions --file "$archive" \
+            --directory "$directory" gh_2.108.0_linux_amd64/bin/gh
+          binary="$directory/gh_2.108.0_linux_amd64/bin/gh"
+          test -x "$binary"
+          "$binary" --version
+          printf '%s\n' "$directory/gh_2.108.0_linux_amd64/bin" >> "$GITHUB_PATH"
+      - name: Require immutable prepared artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.prepare-publication.outputs.prepared-id }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          test ! -e release-artifacts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare-publication.outputs.prepared-id }}
+          path: release-artifacts
+      - name: Install hash-pinned verification tooling
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          uv venv --python "$(command -v python)" "$RUNNER_TEMP/release-tools"
+          uv pip install --python "$RUNNER_TEMP/release-tools/bin/python" --require-hashes -r scripts/release/verify-requirements.txt
+      - name: Stage immutable GitHub draft, verify PyPI upload, and publish GitHub Release last
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DCF_RELEASE_SETTINGS_READ_TOKEN: ${{ secrets.DCF_RELEASE_SETTINGS_READ_TOKEN }}
+          RELEASE_ENABLED: ${{ vars.DCF_RELEASE_ENABLED }}
+          PUBLISH_INTENT: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          test "$(command -v gh)" = "$RUNNER_TEMP/gh-release-cli/gh_2.108.0_linux_amd64/bin/gh"
+          "$RUNNER_TEMP/release-tools/bin/python" scripts/release/github_release.py
+      - name: Retain original proofs and registry and GitHub release verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: publication-evidence-pypi-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            release-artifacts/manifest.json
+            release-artifacts/proofs/
+            registry-evidence/
+            github-release-evidence/
           if-no-files-found: error
           retention-days: 90

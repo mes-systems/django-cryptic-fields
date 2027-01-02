@@ -72,17 +72,12 @@ def check_provenance(data, file, item, ctx, proofs):
         )
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=DIST)
-    parser.add_argument("evidence", type=Path)
-    args = parser.parse_args()
-    ctx = context()
+def verify_registry(root, ctx, evidence):
     policy = release_policy(ctx)
     index_host, files_host = policy["index_host"], policy["files_host"]
-    manifest = verify_manifest(args.root, ctx)
-    proofs = verified_proofs(args.root, ctx, tuple(PREDICATES))
-    args.evidence.mkdir()
+    manifest = verify_manifest(root, ctx)
+    proofs = verified_proofs(root, ctx, tuple(PREDICATES))
+    evidence.mkdir()
     project, version = quote(ctx["project"], safe=""), quote(ctx["version"], safe="")
     data = strict_json(
         fetch(f"https://{index_host}/pypi/{project}/{version}/json", index_host, 4 * 1024 * 1024)
@@ -109,10 +104,18 @@ def main():
         )
         url = f"https://{index_host}/integrity/{project}/{version}/{quote(filename, safe='')}/provenance"
         proof = strict_json(fetch(url, index_host, 8 * 1024 * 1024))
-        check_provenance(proof, args.root / "dist" / filename, item, ctx, proofs)
-        write_json(args.evidence / f"{filename}.provenance.json", proof)
-    write_json(args.evidence / "manifest.json", manifest)
+        check_provenance(proof, root / "dist" / filename, item, ctx, proofs)
+        write_json(evidence / f"{filename}.provenance.json", proof)
+    write_json(evidence / "manifest.json", manifest)
     print("Registry bytes and two signed predicates for each file verified.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=DIST)
+    parser.add_argument("evidence", type=Path)
+    args = parser.parse_args()
+    verify_registry(args.root, context(), args.evidence)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,9 @@
 Publication is disabled by default. A tag or merge does not publish. The manual
 `Publish reviewed release` workflow defaults to `validation`, which builds and
 tests without OIDC or upload. Publishing requires selecting `testpypi` or
-`pypi`, explicit intent, and that registry's separate enable flag.
+`pypi`, explicit intent, and that registry's separate enable flag. Production
+publishes the same attested distributions to PyPI and as an immutable GitHub
+Release; TestPyPI never creates a GitHub Release.
 
 ## Maintainer setup
 
@@ -35,11 +37,28 @@ tests without OIDC or upload. Publishing requires selecting `testpypi` or
    set `DCF_TEST_RELEASE_ENABLED=true` and run the procedure below with target
    `testpypi`. This uploads only to `https://test.pypi.org/legacy/` and checks
    TestPyPI's returned bytes and proofs; it does not promote or publish anything
-   on production PyPI. Confirm the real protected environment claims are present
+   on production PyPI or GitHub Releases. Confirm the real protected environment claims are present
    on GitHub Sigstore certificates and both predicate types are accepted by the
    registry. The local validation workflow cannot establish this.
-6. Only after successful live qualification and separate approval, configure
-   production and set `DCF_RELEASE_ENABLED=true`. Keep it unset or false otherwise.
+6. For production, enable [immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)
+   in the repository settings. The workflow must obtain a successful live
+   `enabled: true` response from GitHub's immutable-release setting API before
+   it creates a draft or uploads to PyPI, and again before publication.
+   The [setting endpoint](https://docs.github.com/en/rest/repos/repos#check-if-immutable-releases-are-enabled-for-a-repository)
+   requires repository Administration **read** access. Anonymous access is
+   unavailable and the ordinary workflow token may not have this permission.
+   If necessary, independently authorize a short-lived, repository-scoped
+   credential with **Administration: read only** (fine-grained token or
+   narrowly scoped GitHub App token), placed in the protected `pypi`
+   environment as `DCF_RELEASE_SETTINGS_READ_TOKEN`. It is used only for the
+   fixed HTTPS GET of that setting, never for uploads, publishing, or changing
+   configuration; otherwise the workflow attempts the read with its existing
+   token. Denied, unavailable or disabled settings stop production publication.
+   Do not grant a broad personal token or Administration write access.
+7. Only after successful live TestPyPI qualification, separate approval and
+   the production setup above, set `DCF_RELEASE_ENABLED=true`. Keep it unset
+   or false otherwise. The workflow does not provision this credential or
+   alter repository settings.
 
 GitHub environment protection and Trusted Publishing are security boundaries.
 Workflow guards alone cannot protect against someone able to change and run a
@@ -55,12 +74,19 @@ external settings or assert that they are already enabled.
    compatibility, Vault integration and Release pipeline validation.
 3. Create the immutable `v<version>` tag on that exact commit. Run the workflow
    at that tag, select the authorized registry target and explicitly select
-   `publish`. Review the SHA and both environment approval requests; do not
-   approve an unreviewed workflow, a different version or another target.
-4. Inspect the final registry verification step and retained evidence. Failed
-   publication or verification is not a successful release. Do not automatically
-   retry partial releases, skip existing uploads, delete files or move tags.
-   Investigate the existing registry files and their proofs first.
+   `publish`. Review the SHA and protected environment approval requests,
+   including the separate production publishing job; do not approve an unreviewed workflow, a different version or another target.
+4. Inspect the final registry verification and, for production, the native
+   GitHub release and asset verification. Both must pass for production success.
+   A failed PyPI upload or Integrity check leaves the GitHub release a draft.
+   If PyPI succeeded but a subsequent GitHub step failed, the draft or published
+   release requires explicit operator reconciliation. Do not automatically
+   retry, overwrite or delete releases/assets, skip existing uploads or move
+   tags. Registry publication and GitHub release publication are not an atomic
+   transaction; do not edit the staged draft, release settings, tag or
+   protection rules while the workflow runs. The last draft/settings check
+   and GitHub's publication API are not an atomic compare-and-set; final
+   verification detects a mismatch rather than guaranteeing a rollback.
 
 ## What the pipeline verifies
 
@@ -82,22 +108,44 @@ external settings or assert that they are already enabled.
   replaced. Installed runtime dependencies in the package qualification lane
   are audited. Ordinary PR and main CI keep the existing service matrices.
 - After every test passes and the selected publisher environment is approved,
-  the publisher verifies the original build evidence and requests a distinct
+  the preparation job verifies the original build evidence and requests a distinct
   [PyPI Publish attestation](https://docs.pypi.org/attestations/publish/v1/) per
   unchanged file. Exactly one SLSA and one Publish attestation are required.
   Both must identify the approved workflow, tag, commit and run attempt, and
   their distinct target-specific build and publisher environments must match.
-- Immediately before uploading, the publisher repeats the live source gates:
-  current remote tag, current `main` ancestry, latest exact source CI results
-  and protection checks. Approval does not allow publication after these change.
-  `uv publish --trusted-publishing always --attestations never` uploads the
-  already verified sidecars via OIDC to the fixed selected registry. Here
-  `never` means never **generate** new attestations, not discard existing ones.
-- The final step downloads the actual distributions from the selected registry,
+  The production job downloads the prepared distributions and proofs by
+  immutable artifact ID; it never rebuilds or resigns them.
+- Production uses a separately approved publishing job with GitHub release write
+  permission. It requires the existing reviewed tag, immutable releases enabled,
+  and absence of any existing GitHub draft or release for that tag. It creates a
+  draft and attaches exactly 11 files: the wheel, sdist, manifest, and the original
+  SLSA/Publish Sigstore bundles and PEP 740 sidecars for each distribution.
+  It verifies the draft's identity and every uploaded name, SHA-256 and size.
+  Nothing is attached, replaced or deleted on existing releases.
+- Immediately before uploading to PyPI or TestPyPI, the publisher repeats the
+  live source gates: current remote tag, current `main` ancestry, latest exact
+  source CI results and protection checks. Production additionally rechecks the
+  staged draft and immutable setting. The pinned **uv 0.14.0** uploads the exact
+  existing sidecar files via short-lived OIDC authentication:
+  `uv publish --trusted-publishing always --attestations never`. Here `never`
+  means never **generate** new attestations, not discard existing ones.
+- The workflow downloads the actual distributions from the selected registry,
   compares size and SHA-256 with the manifest, and verifies both original
   predicates from its [Integrity API](https://docs.pypi.org/api/integrity/).
-  The manifest, original Sigstore bundles, PEP 740 attestations and registry
-  proofs are retained as workflow evidence.
+  Only after successful production PyPI verification and another source/draft/
+  immutable-setting check does it publish the exact GitHub draft by release ID.
+  It requires the published release's immutable state, matching assets, and
+  successful `gh release verify` and `gh release verify-asset` for all 11 assets.
+  The production job installs the checksum-pinned official GitHub CLI 2.108.0
+  with SHA-256 Git reference support (see [GitHub CLI #13429](https://github.com/cli/cli/issues/13429)).
+  Its exact version and both native verification command usages must be present
+  before any write; an old runner CLI returning generic help cannot pass.
+  GitHub natively generates its own immutable-release attestation, distinct
+  from the PyPI Publish assertion covering PyPI files.
+- The manifest, original Sigstore bundles, PEP 740 attestations, registry proofs
+  and GitHub verification evidence are retained as workflow artifacts. Build,
+  compatibility, validation, TestPyPI and proof preparation have no GitHub
+  release write permission.
 
 No publication job runs on a pull request. The pipeline currently permits only
 one pure-Python wheel and one sdist; future native or platform-specific wheels
@@ -125,6 +173,19 @@ alone does not enforce this project's complete release policy. Never substitute
 TestPyPI proof, an unrelated package/version or a different artifact hash.
 Retain approved dependency locks/hashes when installing.
 
+When downloading the production package from its GitHub Release, also verify
+the native immutable release and exact downloaded file (including the manifest
+and sidecars when using them). For example:
+
+```sh
+tag="v<version>"  # substitute the exact tag
+gh release verify "$tag" --repo mes-systems/django-cryptic-fields
+gh release verify-asset "$tag" "$wheel" --repo mes-systems/django-cryptic-fields
+```
+
+GitHub's automatically generated source-code archives are not those uploaded
+package distributions and are not covered by the per-asset verification.
+
 Attestations establish artifact origin and integrity, not absence of defects,
 vulnerabilities, reproducible builds, regulatory compliance, or correct deployment
 configuration. A missing or mismatched proof is unresolved, not evidence that
@@ -132,7 +193,7 @@ the package is safe. See the [PyPI attestation security model](https://docs.pypi
 
 ## Local validation
 
-With Python 3.13 and the pinned uv version used by CI, run:
+With Python 3.13 and uv **0.14.0**, run:
 
 ```sh
 uv venv --python 3.13 .venv-release
