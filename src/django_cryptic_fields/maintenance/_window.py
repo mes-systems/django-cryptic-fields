@@ -1,4 +1,4 @@
-"""Ephemeral bounded crypto preparation; the runner still owns every CAS."""
+"""Prepare bounded, in-memory crypto batches before committing each row through the runner."""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ class _Entry:
 
 
 class Window:
-    """Own only one field, snapshot budget, and current envelope at a time."""
+    """Hold prepared work for one field, envelope snapshot, and bounded admission window."""
 
     def __init__(self, scope: _BoundScope, expected: EnvelopeBackend) -> None:
         self.scope = scope
@@ -120,7 +120,7 @@ class Window:
         raise error
 
     def admit(self, pk: object) -> bool:
-        """Reserve externally before reading a PK. A full window doesn't consume it."""
+        """Admit a separately reserved primary key; a full window does not consume that key."""
         if self.full():
             return False
         storage = self.scope.for_pk(pk)
@@ -221,7 +221,7 @@ class Window:
         return self._run(tokens, encrypt=False)
 
     def prepare(self, dispatch: Callable[[], bool]) -> tuple[PreparedRow, ...]:
-        """Prepare a contiguous prefix. No result may be committed on failure."""
+        """Prepare a contiguous row prefix; do not make results available for commit on failure."""
         if not self._entries:
             return ()
         decoded = self._decoded(dispatch)

@@ -1,4 +1,4 @@
-"""Explicit literal-only encrypted bulk updates on the opt-in PostgreSQL engine."""
+"""Explicit literal encrypted bulk updates using the opt-in PostgreSQL backend."""
 
 from __future__ import annotations
 
@@ -550,12 +550,15 @@ def bulk_update_encrypted(
     *,
     batch_size: int | None = None,
 ) -> int:
-    """Encrypt loaded literal values, then atomically update a scoped queryset.
+    """Encrypt loaded literal model values and update a scoped queryset atomically.
 
-    This is explicit because Django's ordinary bulk_update generates the same
-    public CASE expressions as arbitrary update. It does not call save(),
-    field pre_save, or signals. DCF only stages bounded encrypted writes and
-    does not fetch/decrypt current values or send ciphertext back to callers.
+    Use this helper rather than ordinary Django bulk_update() because arbitrary
+    SQL CASE expressions are not admitted as encrypted writes. Objects must have
+    loaded literal values for the selected fields. batch_size limits the SQL write
+    batch; bounded encryption staging is separate. Return the number of updated
+    rows. The helper does not read current field values, call save(), run field
+    pre_save or model signals, or return ciphertext. It is not a compare-and-swap
+    operation or an authorization check.
     """
     if batch_size is not None and (type(batch_size) is not int or batch_size <= 0):
         raise ValueError("Batch size must be a positive integer.")
@@ -611,7 +614,7 @@ async def abulk_update_encrypted(
     *,
     batch_size: int | None = None,
 ) -> int:
-    """Run the same synchronous ORM boundary in Django's worker thread."""
+    """Execute bulk_update_encrypted() in Django's thread-sensitive worker with the same write semantics."""
     return await sync_to_async(bulk_update_encrypted, thread_sensitive=True)(
         queryset, objs, fields, batch_size=batch_size
     )

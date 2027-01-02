@@ -1,4 +1,4 @@
-"""Private DCF v1 framing. Nothing in this module authenticates or dispatches a token."""
+"""Encode and parse DCF v1 frames without authenticating ciphertext or dispatching a backend."""
 
 import re
 from dataclasses import dataclass
@@ -8,6 +8,8 @@ from .errors import ConfigurationError, InvalidCiphertextError
 
 
 class EnvelopeSuite(Enum):
+    """Stable identifiers for supported DCF v1 native ciphertext formats."""
+
     FERNET = 1
     AES_256_GCM = 2
     # Value 3 remains reserved for IETF ChaCha20-Poly1305 (96-bit nonce).
@@ -31,7 +33,11 @@ def _identifier(value: str) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class RouteIdentity:
-    """A logical route. Originating in an outer header does not make it trusted."""
+    """Identify one logical suite, key ID, and positive key version.
+
+    A route parsed from an outer header is an unverified claim, not trusted
+    configuration or an authenticated key identifier.
+    """
 
     suite: EnvelopeSuite
     key_id: str
@@ -67,10 +73,10 @@ def encode_header(route: RouteIdentity) -> bytes:
 
 
 def split_envelope(token: bytes, *, max_token_bytes: int) -> tuple[RouteIdentity, bytes]:
-    """Split an UNVERIFIED route and a nonempty, opaque native ciphertext body.
+    """Split a bounded token into an unverified route and opaque native ciphertext.
 
-    Select only from trusted configuration. No integrity or domain check has occurred.
-    The limit covers the complete wire token, including the header.
+    Select a reader only from trusted configuration. This function performs no
+    integrity or policy-domain check. The byte limit includes the header.
     """
     _check_limit(max_token_bytes)
     if type(token) is not bytes:
@@ -115,7 +121,7 @@ def encode_inner(
     purpose: str,
     max_plaintext_bytes: int,
 ) -> bytes:
-    """Build the frame the selected native backend must authenticate in full."""
+    """Build the inner route, policy, purpose, and payload frame for native authenticated encryption."""
     _check_limit(max_plaintext_bytes)
     if type(plaintext) is not bytes:
         raise TypeError("Plaintext must be bytes.")

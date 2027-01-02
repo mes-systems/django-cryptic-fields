@@ -1,10 +1,10 @@
-"""One fixed local HPKE Base suite: ML-KEM-1024 / HKDF-SHA512 / AES-256-GCM.
+"""Local HPKE Base mode: ML-KEM-1024, HKDF-SHA512, and AES-256-GCM.
 
-The native body is ``enc || ct``. ML-KEM is standardized by FIPS 203; the PQ
-extension to RFC 9180 is still draft-ietf-hpke-pq-05, not a final RFC or FIPS
-certification. An incompatible wire change needs a distinct version and suite,
-never reinterpretation of stored values. Anyone with the recipient's public
-key can create new valid messages: this is not sender authentication.
+The native token is the encapsulated key followed by ciphertext (enc || ct). ML-KEM is standardized by FIPS 203;
+this HPKE post-quantum extension uses draft-ietf-hpke-pq-05, not a final RFC or
+FIPS certification. An incompatible wire change requires a distinct version
+and suite. Anyone with the recipient's public key can create a valid message;
+Base mode does not authenticate the sender.
 """
 
 from asyncio import to_thread
@@ -46,7 +46,7 @@ def _provider() -> _Provider:
 
 
 class MLKEM1024HPKEEncryptor:
-    """Encrypt-only capability. Accepts a separately provisioned native public key."""
+    """Encrypt with a separately provisioned ML-KEM-1024 public key; cannot decrypt."""
 
     __slots__ = ("_public_key",)
 
@@ -72,7 +72,7 @@ class MLKEM1024HPKEEncryptor:
 
 
 class MLKEM1024HPKEBackend:
-    """Full read/write capability. Derives the public key from one native private key."""
+    """Encrypt and decrypt using a native ML-KEM-1024 private key and its derived public key."""
 
     __slots__ = ("_private_key", "_writer")
 

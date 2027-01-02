@@ -1,4 +1,4 @@
-"""Local AES-256-GCM field values. This raw format has no key ID or field identity."""
+"""Local AES-256-GCM ciphertext without a key identifier or application-domain binding."""
 
 from asyncio import to_thread
 from os import urandom
@@ -17,14 +17,14 @@ _AAD = b"django-cryptic-fields:raw:v1:aes-256-gcm"
 
 
 class AESGCMBackend:
-    """One explicit, dedicated 32-byte key. Tokens are nonce || ciphertext || tag.
+    """Encrypt with one dedicated, randomly generated 32-byte key.
 
-    Use a freshly generated random key, not password bytes. Each encrypt draws
-    a new random 96-bit nonce; uniqueness is probabilistic. Across all writers,
-    rotate before 2**32 encryptions with this key (NIST SP 800-38D, §8.3),
-    including operations discarded after dispatch. The caller must enforce that
-    budget: this adapter neither counts uses nor manages keys. A token is not
-    bound to a particular row, field, or tenant.
+    Tokens contain a fresh, random 96-bit nonce followed by ciphertext and its
+    authentication tag. Nonce uniqueness is probabilistic. Across all writers,
+    rotate before 2**32 encryptions with
+    this key (NIST SP 800-38D, section 8.3), including discarded results after
+    dispatch. The application must enforce this budget; the backend neither counts
+    uses nor manages keys. A token is not bound to a particular row, field, or tenant.
     """
 
     __slots__ = ("_cipher",)
@@ -64,10 +64,11 @@ class AESGCMBackend:
         raise InvalidCiphertextError("Invalid AES-256-GCM ciphertext.")
 
     async def aencrypt(self, plaintext: bytes) -> bytes:
-        """Offload to the thread pool; cancellation cannot undo dispatched encryption."""
+        """Offload encryption to a worker thread; cancellation cannot undo dispatched encryption."""
         check_direct_backend(self, AESGCMBackend)
         return await to_thread(self.encrypt, plaintext)
 
     async def adecrypt(self, ciphertext: bytes) -> bytes:
+        """Offload authenticated decryption to a worker thread."""
         check_direct_backend(self, AESGCMBackend)
         return await to_thread(self.decrypt, ciphertext)

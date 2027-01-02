@@ -1,4 +1,4 @@
-"""Bounded Vault Transit batch wire format. No transport-specific serialization."""
+"""Plan and validate bounded Vault Transit batch wire requests independently of the transport."""
 
 from __future__ import annotations
 
@@ -170,7 +170,7 @@ def fits_group(
     operation: _Operation,
     key_version: int | None,
 ) -> bool:
-    """Can these validated item lengths share one request without building its body?"""
+    """Test whether validated item sizes fit one request without materializing its body."""
     if len(lengths) > item_limit:
         return False
     wrapper = len(START) + len(END)

@@ -1,4 +1,4 @@
-"""Bounded, versioned HMAC prefixes for opt-in encrypted text fields."""
+"""Build bounded, versioned HMAC prefixes for opt-in encrypted text equality matching."""
 
 from __future__ import annotations
 
@@ -58,10 +58,11 @@ def _copy_keys(keys: Mapping[int, bytes]) -> dict[int, bytes] | None:
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False, init=False)
 class BlindIndexKeyring:
-    """One active write version and a bounded set of equality read versions.
+    """Select one active blind-index write version and a bounded set of read versions.
 
-    Use independently provisioned random 32-byte secrets, never encryption
-    keys, Django SECRET_KEY or fallback material. Versions are never reused.
+    Use exact or ASCII-only case-insensitive normalization as configured by the
+    field. Provision independent random 32-byte secrets. Never reuse encryption
+    keys, Django SECRET_KEY, fallback material, or version numbers for blind indexes.
     """
 
     active_version: int

@@ -1,4 +1,10 @@
-"""Model fields that store DCF envelopes and expose typed logical values."""
+"""Django fields that store DCF envelopes as binary values and expose typed logical values.
+
+The field's policy and purpose select an explicitly configured envelope
+resolver. Ordinary lookups other than isnull and Django fixture serialization
+are unsupported. The opt-in blind-index helper provides verified text equality
+matching without making ordinary field equality queries available.
+"""
 
 from __future__ import annotations
 
@@ -297,6 +303,15 @@ class _EncryptedDecimalFormField(_RedactedFormField, forms.DecimalField):
 
 
 class _EncryptedField(models.Field, Generic[_T]):
+    """Shared binary storage contract for the typed encrypted fields.
+
+    Model values remain logical values in Python. Prepare model writes through the field
+    and encrypt at the SQL write boundary. A nullable field can store SQL NULL;
+    empty values are encrypted normally. A raw non-NULL value or SQL expression
+    cannot cross the ordinary update boundary. Reads authenticate and decode the
+    stored bytes with the configured field policy and purpose.
+    """
+
     empty_strings_allowed = False
     _allows_length = False
     _requires_length = False
@@ -564,6 +579,12 @@ class _EncryptedField(models.Field, Generic[_T]):
 
 
 class _EncryptedStringField(_EncryptedField[str]):
+    """Shared text codec with optional blind-index normalization.
+
+    Blind indexes allow explicit candidate selection and verification; the stored
+    prefix alone is not proof of equality.
+    """
+
     _allows_length = True
     _form_class = _EncryptedStringFormField
     _invalid_storage = "Invalid DCF text field ciphertext."
@@ -697,13 +718,13 @@ class _EncryptedStringField(_EncryptedField[str]):
 
 
 class EncryptedTextField(_EncryptedStringField):
-    """Envelope-protected Unicode text with optional logical max_length."""
+    """Store Unicode text in an authenticated envelope; max_length optionally limits logical characters."""
 
     _widget = forms.Textarea
 
 
 class EncryptedCharField(_EncryptedStringField):
-    """Unicode text with a positive logical max_length, stored as binary."""
+    """Store Unicode text with a required positive logical max_length in a binary column."""
 
     _requires_length = True
 
@@ -723,7 +744,7 @@ class EncryptedCharField(_EncryptedStringField):
 
 
 class EncryptedEmailField(_EncryptedStringField):
-    """Django-validated email text without normalization or equality lookup."""
+    """Store Django-validated email text without changing its spelling or enabling ordinary equality lookups."""
 
     _widget = forms.EmailInput
     _form_class = _EncryptedAddressFormField
@@ -746,7 +767,7 @@ class EncryptedEmailField(_EncryptedStringField):
 
 
 class EncryptedURLField(_EncryptedStringField):
-    """Django-validated URL text without scheme insertion or normalization."""
+    """Store Django-validated URL text without scheme insertion or normalization."""
 
     _widget = forms.URLInput
     _form_class = _EncryptedAddressFormField
@@ -832,7 +853,7 @@ class EncryptedBinaryField(_EncryptedField[bytes]):
 
 
 class EncryptedJSONField(_EncryptedField[_JSONValue]):
-    """Strict JSON values; top-level None is reserved for nullable SQL NULL."""
+    """Store strict JSON values; top-level None represents SQL NULL only when null=True."""
 
     empty_values = (None,)
     _form_class = _EncryptedJSONFormField
@@ -905,7 +926,7 @@ class EncryptedFloatField(_EncryptedField[float]):
 
 
 class EncryptedDecimalField(_EncryptedField[Decimal]):
-    """Finite Decimal with exact sign, coefficient and exponent."""
+    """Store a finite Decimal while preserving its sign, coefficient, and exponent."""
 
     _form_class = _EncryptedDecimalFormField
 

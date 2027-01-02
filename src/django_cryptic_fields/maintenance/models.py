@@ -1,4 +1,4 @@
-"""Durable, database-local control state. Never store field values or keys."""
+"""Durable database-local maintenance control state; never store field values or keys."""
 
 from datetime import datetime
 from typing import TYPE_CHECKING, ClassVar
@@ -8,6 +8,8 @@ from django.db import models
 
 
 class JobState(models.TextChoices):
+    """Persisted migration lifecycle, including paused and terminal states."""
+
     READY = "ready"
     RUNNING = "running"
     PAUSED = "paused"
@@ -16,6 +18,8 @@ class JobState(models.TextChoices):
 
 
 class JobError(models.TextChoices):
+    """Bounded last_error categories, including the nonterminal window deadline hint."""
+
     CONFLICT = "conflict"
     POLICY_CHANGED = "policy_changed"
     INVALID_CIPHERTEXT = "invalid_ciphertext"
@@ -31,12 +35,14 @@ class JobError(models.TextChoices):
 
 
 class DispatchExecutor(models.TextChoices):
+    """Persisted owner of a background migration plan."""
+
     CELERY = "celery"
     DJANGO_TASKS = "django-tasks", "Django Tasks"
 
 
 class MigrationJob(models.Model):
-    """A fixed route transition on exactly one local model field and database."""
+    """Durable route transition, checkpoint, and outcome counts for one local field."""
 
     objects = models.Manager()
 
@@ -85,7 +91,7 @@ class MigrationJob(models.Model):
 
 
 class MigrationLease(models.Model):
-    """Singleton fencing and pacing across E.0 jobs on this PostgreSQL DB."""
+    """Singleton database-local execution lease and row reservation clock for maintenance jobs."""
 
     objects = models.Manager()
 
@@ -116,7 +122,7 @@ class MigrationLease(models.Model):
 
 
 class MigrationDispatch(models.Model):
-    """One immutable execution plan and at most one logical batch per job."""
+    """Immutable background execution plan with at most one outstanding logical batch per job."""
 
     objects = models.Manager()
 

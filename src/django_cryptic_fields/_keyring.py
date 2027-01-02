@@ -13,12 +13,12 @@ _MAX_ROUTES = 64
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False, init=False)
 class KeyringSnapshot:
-    """One writer, bounded readers, and no dynamic lookup by ciphertext key id.
+    """Map a bounded set of read routes to aliases and select one active writer.
 
-    Stage a separately provisioned backend for reading before activating it for
-    writes. An alias can identify only one route in a snapshot; distinct aliases
-    are not proof of distinct key material, appropriate suite, or fleet rollout.
-    The adapter must check suite/backend compatibility against trusted configuration.
+    Stage separately provisioned read routes before activation. Each alias binds
+    one route; distinct aliases do not prove distinct keys or fleet rollout. The
+    envelope adapter validates suite/backend compatibility. Ciphertext cannot add
+    or change a binding.
     """
 
     active: RouteIdentity
@@ -45,11 +45,11 @@ class KeyringSnapshot:
 
     @property
     def active_alias(self) -> str:
-        """Trusted backend alias for the only write route."""
+        """Return the configured alias for the active write route."""
         return self.routes[self.active]
 
     def resolve(self, route: RouteIdentity) -> str:
-        """Select exactly one configured reader or reject the envelope."""
+        """Return the alias for an exact configured route; reject an unknown route."""
         if type(route) is RouteIdentity:
             alias = self.routes.get(route)
             if alias is not None:
@@ -57,7 +57,7 @@ class KeyringSnapshot:
         raise InvalidCiphertextError("Invalid DCF envelope.")
 
     def stage(self, route: RouteIdentity, backend_alias: str) -> "KeyringSnapshot":
-        """Return a snapshot with an additional reader. Never replace a binding."""
+        """Return a new snapshot with an additional reader, without replacing an existing binding."""
         if type(route) is not RouteIdentity or route in self.routes:
             raise ConfigurationError("Invalid or repeated keyring route.")
         routes = dict(self.routes)
@@ -65,5 +65,5 @@ class KeyringSnapshot:
         return KeyringSnapshot(active=self.active, routes=routes)
 
     def activate(self, route: RouteIdentity) -> "KeyringSnapshot":
-        """Switch the writer to a known route; all readers remain configured."""
+        """Return a new snapshot with a known route as writer and all existing readers retained."""
         return KeyringSnapshot(active=route, routes=self.routes)

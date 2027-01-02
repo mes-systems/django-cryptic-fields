@@ -1,4 +1,4 @@
-"""Importable worker entry point, loaded only with the qualified E.3 executor."""
+"""Importable worker entry point for the qualified Django Tasks/Ox executor."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def _register(function: Callable[..., None]) -> Task:
 
 @_register
 def migration_batch(context: TaskContext, *args: object, **kwargs: object) -> None:
-    """Consume an exact DCF delivery only; never return application data."""
+    """Consume a reserved delivery by its exact IDs; return no application data."""
     if kwargs or len(args) != 3 or type(args[0]) is not str:
         return
     using = args[0]

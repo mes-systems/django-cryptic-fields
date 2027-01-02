@@ -1,4 +1,4 @@
-"""Authenticated DCF envelope operations over explicitly configured native backends."""
+"""Authenticate DCF envelope metadata and payloads using explicitly configured native backends."""
 
 from asyncio import to_thread
 from collections.abc import Callable, Mapping, Sequence
@@ -36,10 +36,11 @@ _MIB = 1024 * 1024
 
 @dataclass(frozen=True, slots=True)
 class EnvelopeLimits:
-    """Bounds for application values, complete tokens and batch input/output.
+    """Bound per-value plaintext bytes, complete ciphertext tokens, and batch sizes.
 
-    These are admission limits, not limits on a remote provider's transport
-    buffers. Native backends may have additional, lower operational limits.
+    max_batch_bytes limits aggregate input and output separately. These are
+    application admission limits, not remote request-buffer limits. Individual
+    backends may enforce smaller wire limits.
     """
 
     max_plaintext_bytes: int = _MIB
@@ -199,12 +200,20 @@ def _remap(error: BatchOperationError, positions: tuple[int, ...]) -> BatchOpera
 
 @dataclass(frozen=True, slots=True, repr=False, eq=False, init=False)
 class EnvelopeBackend:
-    """Fixed trusted keyring and policy, with one active writer and no fallback.
+    """Encrypt and decrypt DCF v1 envelopes with one active write route.
 
-    Only the shipped backend classes may bind suites in v1. Sharing distinct
-    Python objects is not proof of distinct key material: callers must provision
-    dedicated keys and enforce deployment/nonce budgets. Activate a staged
-    route by constructing a new adapter for subsequent operations.
+    The trusted keyring maps each route to one supported, built-in backend. Bind
+    policy_id and purpose to the application domain; decryption checks the
+    selected route and both identifiers inside the authenticated native ciphertext.
+    The outer route header is not trusted before authentication. No fallback is
+    attempted, and an envelope is not inherently bound to a row or sender.
+
+    Provision separate key material for distinct routes and enforce each key's
+    usage and nonce budget. Distinct Python objects do not prove distinct keys.
+    Stage and activate routes by constructing a new adapter for later operations.
+
+    Batch operations preserve input order, including duplicates. An error returns
+    no partial results; it does not prove that earlier provider work did not occur.
     """
 
     _keyring: KeyringSnapshot
@@ -346,6 +355,7 @@ class EnvelopeBackend:
         return value[offset:]
 
     def encrypt(self, plaintext: bytes) -> bytes:
+        """Return a DCF v1 token for plaintext bytes using the active write route."""
         self._check_policy()
         item = self._prepare(plaintext, encrypt=True)
         return self._finish(
@@ -355,6 +365,7 @@ class EnvelopeBackend:
         )
 
     def decrypt(self, ciphertext: bytes) -> bytes:
+        """Return plaintext only after authenticating the selected route, policy, purpose, and payload."""
         self._check_policy()
         item = self._prepare(ciphertext, encrypt=False)
         return self._finish(
@@ -364,12 +375,14 @@ class EnvelopeBackend:
         )
 
     async def aencrypt(self, plaintext: bytes) -> bytes:
+        """Encrypt to the active route without running blocking envelope preparation on the event loop."""
         self._check_policy()
         item = await to_thread(self._prepare, plaintext, encrypt=True)
         result = await self._registry.aencrypt(item.value, backend=item.binding.alias)
         return await to_thread(self._finish, item.binding, result, encrypt=True)
 
     async def adecrypt(self, ciphertext: bytes) -> bytes:
+        """Decrypt and validate the same envelope as decrypt() using the asynchronous backend path."""
         self._check_policy()
         item = await to_thread(self._prepare, ciphertext, encrypt=False)
         result = await self._registry.adecrypt(item.value, backend=item.binding.alias)
@@ -467,10 +480,11 @@ class EnvelopeBackend:
         storage_prefix_bytes: int,
         prepared_read: _Item | None = None,
     ) -> tuple[int, int] | None:
-        """Local ORM admission: input bytes and upper bound on result bytes.
+        """Calculate local ORM admission cost and a result-size upper bound.
 
-        None denotes a native single-item wire budget, not a provider failure.
-        Keep DCF batch output limits independent of scalar-value limits.
+        None means the item exceeds the native batch single-item wire budget,
+        not that the provider failed. A supported scalar path can handle it.
+        Batch output limits remain separate from per-value limits.
         """
         if encrypt:
             binding = self._bindings[self._keyring.active_alias]
@@ -579,13 +593,17 @@ class EnvelopeBackend:
         return output
 
     def encrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
+        """Encrypt a bounded sequence using the active route and return tokens in input order."""
         return self._many(plaintexts, encrypt=True)
 
     def decrypt_many(self, ciphertexts: Sequence[bytes]) -> list[bytes]:
+        """Decrypt a bounded sequence using its configured routes and return values in input order."""
         return self._many(ciphertexts, encrypt=False)
 
     async def aencrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
+        """Asynchronously encrypt a bounded sequence with the same limits and order as encrypt_many()."""
         return await self._amany(plaintexts, encrypt=True)
 
     async def adecrypt_many(self, ciphertexts: Sequence[bytes]) -> list[bytes]:
+        """Asynchronously decrypt a bounded sequence with the same limits and order as decrypt_many()."""
         return await self._amany(ciphertexts, encrypt=False)

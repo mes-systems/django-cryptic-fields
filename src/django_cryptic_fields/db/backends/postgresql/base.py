@@ -1,4 +1,4 @@
-"""Keep PostgreSQL connection, schema and SQL behavior upstream."""
+"""Preserve upstream PostgreSQL behavior except for the opt-in DCF compilers."""
 
 from django.db.backends.postgresql.base import DatabaseWrapper as PostgreSQLDatabaseWrapper
 from django.db.backends.postgresql.operations import (

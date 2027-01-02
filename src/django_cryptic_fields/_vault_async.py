@@ -1,4 +1,4 @@
-"""Loop-affine HTTP connections; the existing process-wide profile owns token/lease state."""
+"""Manage loop-owned HTTP connections with shared process-local profile authentication and lease state."""
 
 from __future__ import annotations
 
