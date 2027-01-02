@@ -21,6 +21,7 @@ dependencies = [
 [project.optional-dependencies]
 xchacha = ["PyNaCl>=1.6.2,<2"]
 vault = ["hvac>=2.4,<3", "requests>=2.32.5,<3", "httpx>=0.28.1,<1"]
+celery = ["celery>=5.7,<5.8; python_version < '3.15'"]
 
 [project.urls]
 Source = "https://github.com/mes-systems/django-cryptic-fields"

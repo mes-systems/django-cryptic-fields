@@ -26,6 +26,7 @@ class JobError(models.TextChoices):
     CONFIGURATION = "configuration"
     INVALID_CURSOR = "invalid_cursor"
     UNEXPECTED = "unexpected"
+    DISPATCH_EXHAUSTED = "dispatch_exhausted"
 
 
 class MigrationJob(models.Model):
@@ -67,6 +68,15 @@ class MigrationJob(models.Model):
         null_rows = models.PositiveBigIntegerField(default=0)
         missing = models.PositiveBigIntegerField(default=0)
 
+    class Meta:
+        indexes: ClassVar[list[models.Index]] = [
+            models.Index(
+                fields=["id"],
+                condition=models.Q(state=JobState.PAUSED, last_error=JobError.DISPATCH_EXHAUSTED),
+                name="dcf_dispatch_exhausted",
+            )
+        ]
+
 
 class MigrationLease(models.Model):
     """Singleton fencing and pacing across E.0 jobs on this PostgreSQL DB."""
@@ -95,5 +105,77 @@ class MigrationLease(models.Model):
                     | models.Q(job_id__isnull=False, token__isnull=False, expires_at__isnull=False)
                 ),
                 name="dcf_migration_lease_complete",
+            ),
+        ]
+
+
+class MigrationDispatch(models.Model):
+    """One immutable execution plan and at most one logical batch per job."""
+
+    objects = models.Manager()
+
+    if TYPE_CHECKING:
+        job_id: UUID
+        batch_size: int
+        rate_limit: int
+        max_duration: int
+        max_in_flight: int
+        batch_start_scanned: int | None
+        publication_id: UUID | None
+        attempts: int
+        next_dispatch_at: datetime | None
+    else:
+        job = models.OneToOneField(
+            MigrationJob,
+            primary_key=True,
+            on_delete=models.CASCADE,
+            related_name="background_dispatch",
+        )
+        batch_size = models.PositiveSmallIntegerField()
+        rate_limit = models.PositiveSmallIntegerField()
+        max_duration = models.PositiveSmallIntegerField()
+        max_in_flight = models.PositiveSmallIntegerField()
+        # A non-null starting count consumes one global logical batch slot.
+        batch_start_scanned = models.PositiveBigIntegerField(null=True)
+        publication_id = models.UUIDField(null=True, unique=True, editable=False)
+        attempts = models.PositiveSmallIntegerField(default=0)
+        # NULL disables dispatch but keeps the immutable plan for explicit resume.
+        next_dispatch_at = models.DateTimeField(null=True)
+
+    class Meta:
+        constraints: ClassVar[list[models.CheckConstraint]] = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(batch_start_scanned__isnull=False)
+                    | models.Q(publication_id__isnull=True, attempts=0)
+                ),
+                name="dcf_dispatch_batch_complete",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(batch_size__range=(1, 1000), rate_limit__range=(1, 100))
+                    & models.Q(max_duration__range=(1, 60), max_in_flight__range=(1, 8))
+                    & models.Q(attempts__lte=5)
+                ),
+                name="dcf_dispatch_limits",
+            ),
+        ]
+        indexes: ClassVar[list[models.Index]] = [
+            models.Index(
+                fields=["next_dispatch_at", "job"],
+                name="dcf_dispatch_waiting",
+                condition=models.Q(
+                    batch_start_scanned__isnull=True, next_dispatch_at__isnull=False
+                ),
+            ),
+            models.Index(
+                fields=["rate_limit"],
+                name="dcf_dispatch_rate",
+                condition=models.Q(next_dispatch_at__isnull=False),
+            ),
+            models.Index(
+                fields=["max_in_flight"],
+                name="dcf_dispatch_slots",
+                condition=models.Q(next_dispatch_at__isnull=False),
             ),
         ]

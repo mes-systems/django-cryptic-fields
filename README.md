@@ -14,8 +14,8 @@ An explicit envelope adapter adds an authenticated storage format and logical
 key routing. The Django field API provides encrypted text, email/URL, binary,
 JSON and numeric columns, with an explicit opt-in blind equality API for text.
 An opt-in PostgreSQL maintenance app supports explicit logical-route migrations
-and a bounded, resumable synchronous runner. Native rewrap, background Celery
-dispatch and automatic key retirement are not included.
+with a bounded synchronous runner or separately configured Celery dispatch.
+Native rewrap and key retirement tooling are not included.
 
 ## Choosing an encryption backend (post-quantum guidance)
 
@@ -1127,9 +1127,8 @@ status (not PK/ciphertext/plaintext/key data); a `scan_finished` state means the
 bounded keyset traversal exhausted its current scope, **not** authoritative
 coverage of a live fleet. Schedule another explicit run only with the intended
 operator recovery plan, and retain the same job ID for interruption recovery.
-E.1 will provide optional bounded Celery dispatch; E.2 will add further rewrap
-capabilities and authoritative inventory/lifecycle operations.
-
+E.2 will add further rewrap capabilities and authoritative inventory/lifecycle
+operations.
 
 Even an exhausted scan is **not** authorization to retire or destroy a key.
 Conflicts, new rows inserted before a cursor, old writers, different fields or
@@ -1138,6 +1137,145 @@ complete authenticated inventory and recovery check. Preserve old decrypt-only
 keys, verify target decryptability, and keep recovery material in isolation.
 Only an explicit operator decision after those checks can retire a key; never
 infer absence of ciphertext from a prefix alone or an unavailable backend.
+
+### Optional background runner with Celery (E.1)
+
+Use the same PostgreSQL app and logical-route setup as the synchronous runner.
+Apply the new maintenance migration explicitly. Install
+`django-cryptic-fields[celery]` on a supported Python (from this checkout,
+`python -m pip install '.[celery]'`). The extra uses stable
+[Celery 5.7](https://docs.celeryq.dev/en/stable/history/whatsnew-5.7.html) on
+Python 3.10–3.14. Python 3.15 does not install this extra's Celery dependency
+and cannot register these tasks, even if Celery is installed separately. The
+base package and synchronous runner still support Python 3.15. If a Vault
+policy requires a TLS/runtime capability unavailable to your Celery workers,
+use the synchronous runner on a compatible runtime; do not lower the policy.
+
+Choose **one** canonical alias to one physical PostgreSQL database for this
+deployment of the background runner. Keep the same alias, application schema,
+queue and logical routes on producer and workers. Configure a trusted private
+RabbitMQ (py-amqp) or Redis broker and a queue not consumed by ordinary application
+workers. For Redis, install a compatible Redis client (for example via
+`celery[redis]>=5.7,<5.8`); the generic DCF extra does not choose a broker.
+Restrict broker publish/consume permissions to the intended services. Use
+authenticated transport and accept only JSON on the dedicated worker. DCF
+declares the configured queue with its existing options, then publishes
+directly to its actual name (RabbitMQ's default exchange, not an app-wide
+catch-all or shared exchange binding). Broker permissions must allow this
+route. A queue alias is not accepted. If Celery's automatic queue creation
+is disabled, list the dedicated queue in the app's `task_queues` explicitly. Do not
+put this queue on a shared or publicly writable broker. The library produces
+only the identifiers described below; it cannot sanitize arbitrary messages
+that other publishers inject before Celery calls the task.
+
+In Django settings, after picking a dedicated alias/queue:
+
+```python
+DCF_MIGRATION_CELERY_APP = "project.celery.app"  # dotted Celery instance, not a module
+DCF_MIGRATION_CELERY_DATABASE = "default"
+DCF_MIGRATION_CELERY_QUEUE = "crypto_maintenance"
+```
+
+In that Celery application's setup, explicitly register the batch task after configuring
+the app. This neither starts workers nor changes global Celery settings:
+
+```python
+from django_cryptic_fields.maintenance.celery import register_migration_tasks
+
+register_migration_tasks(app)
+```
+
+Configure `CELERY_ACCEPT_CONTENT = ["json"]` on this app, use Celery
+protocol 2 with eager execution off, and start a dedicated **prefork**
+worker to enforce the task limits. Registration and publishing refuse an
+app that accepts additional serialization formats:
+
+```shell
+python manage.py migrate dcf_maintenance --database default
+celery -A project.celery:app worker --pool=prefork --concurrency=1 \
+  --prefetch-multiplier=1 --queues=crypto_maintenance
+```
+
+After a dry-run and operator review, schedule with an explicit UUID retained
+before the first attempt:
+
+```shell
+python manage.py crypto_rewrap_enqueue --database default \
+  --model contacts.Contact --field email --job-id "$JOB_ID" \
+  --from-key aes_256_gcm:contact-old:1 --to-key aes_256_gcm:contact-new:2 \
+  --batch-size 100 --rate-limit 20 --max-in-flight 2 --max-duration 60s
+```
+
+Scheduling commits the job and immutable limits before publishing. The JSON
+job report is flushed first. A second JSON line reports reserved, published
+and publication-uncertain counts for the reconciliation pass, not guaranteed
+broker receipt or completed migrations. Reusing the same UUID with the same
+scope and limits is idempotent. Inspect and control it without a working
+broker using the synchronous command's **status, pause and cancel** actions:
+
+```shell
+python manage.py crypto_rewrap --database default --job-id "$JOB_ID" --status
+python manage.py crypto_rewrap --database default --job-id "$JOB_ID" --pause
+python manage.py crypto_rewrap_enqueue --database default --job-id "$JOB_ID" --resume
+python manage.py crypto_rewrap --database default --job-id "$JOB_ID" --cancel
+```
+
+Resolve the durable error or outage before resuming. Use the background
+resume command, not the standalone execution path, to preserve the limits
+and fencing of a scheduled job. An in-flight provider call may still
+complete after pause/cancel but the old holder cannot write afterward.
+
+Configure the operator's scheduler to reconcile about every 15–30 seconds,
+independently of any task completion. A timer that runs the one-shot command
+doesn't queue reconciliation messages while the dedicated worker is absent:
+
+```shell
+python manage.py crypto_rewrap_enqueue --database default --reconcile
+```
+
+Use an external timer (for example systemd) instead of a Beat task on the
+broker. Scheduled wakeups otherwise accumulate when the worker is down,
+outside the durable slot limit. Keep one schedule in ordinary operation.
+Concurrent reconciliation calls are safe because they reserve work under
+the same DB fence. The worker task
+`django_cryptic_fields.migration.batch` is internal: do not publish it
+directly or append application data to the payload.
+
+Backpressure is for **logical batches** (default 2; 1–8), including pending,
+processing and due retry. One outstanding batch per job and one valid worker
+lease per physical DB share the strictest active limits across jobs and
+profiles in that DB. Each batch accounts for at most 100 rows by default
+(1–1000) and cooperatively stops after at most 60 seconds; actual I/O
+operations still need finite timeouts. Row reservations are paced across jobs
+(1–100/s, default 20/s), not a precise provider-start or API-request limit.
+This budget cannot coordinate different physical databases or unrelated
+application/provider callers; if they share a provider quota, isolate their
+profiles or allocate separate budgets. Standalone operator runs do not
+compete with active background plans on the same maintenance DB; the
+unleased row primitive and dry-run are not covered by this budget.
+
+The message contains only the database alias, job UUID and an opaque delivery
+UUID. No plaintext, row identifier, ciphertext, route/secret material or
+task result is sent. Commit precedes publication; duplicate/late delivery
+cannot take another checkpoint. A broker-side outcome can be uncertain, and
+a process can die before or after a data commit. After a DB-clock cooldown
+the reconciler replaces an unresolved delivery with a new UUID, with at
+most five unresolved publishing attempts per logical batch. Cooldown starts
+at 120 seconds and backs off to 480 seconds, each with up to 15 seconds of
+jitter. Workers acknowledge late, do not request broker
+requeue on child death, and do not publish their own retries; incomplete
+committed claims are recovered by the reconciler after expiry. Broker
+redelivery remains possible. An exhausted publication budget pauses with
+`dispatch_exhausted` and stops admission of new logical batches on that
+database. Already-outstanding batches can still reconcile within their own
+budgets. This stops a broker outage from repeating indefinitely across a
+large list of waiting jobs. Inspect the transport and durable status, then
+explicitly resume or cancel each dispatch-exhausted job to reopen admission.
+An error during a particular job's crypto work does not trip this circuit.
+There is no exactly-once broker delivery guarantee, and stale physical
+messages can remain until expiration or consumption. Bound broker retention
+and queue length separately where available; monitor the dedicated queue and
+the last durable progress, not the task result backend.
 
 ## Vault Transit (optional)
 

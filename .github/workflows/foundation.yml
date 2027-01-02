@@ -111,9 +111,9 @@ jobs:
           "$RUNNER_TEMP/dcf-installed/bin/python" -m pip install --only-binary=cryptography "$RUNNER_TEMP/distributions/"*.whl
           "$RUNNER_TEMP/dcf-installed/bin/python" -m pip check
           "$RUNNER_TEMP/dcf-installed/bin/python" -I -m unittest discover -s tests -v
-      - name: Verify the base wheel works without either optional provider
+      - name: Verify the base wheel works without optional dependencies
         run: |
-          "$RUNNER_TEMP/dcf-installed/bin/python" -I -c "from importlib.util import find_spec; from django_cryptic_fields import XChaCha20Poly1305Backend; assert find_spec('nacl') is None and find_spec('hvac') is None"
+          "$RUNNER_TEMP/dcf-installed/bin/python" -I -c "from importlib.util import find_spec; from django_cryptic_fields import XChaCha20Poly1305Backend; assert find_spec('nacl') is None and find_spec('hvac') is None and find_spec('celery') is None"
       - name: Exercise the Vault extra from the same wheel
         run: |
           set -eu
@@ -129,5 +129,14 @@ jobs:
           "$RUNNER_TEMP/dcf-installed/bin/python" -m pip install --only-binary=PyNaCl,cffi "$1[vault,xchacha]"
           "$RUNNER_TEMP/dcf-installed/bin/python" -m pip check
           "$RUNNER_TEMP/dcf-installed/bin/python" -I -m unittest discover -s tests -v
+      - name: Exercise explicit Celery task registration from the same wheel
+        run: |
+          set -eu
+          set -- "$RUNNER_TEMP/distributions/"*.whl
+          test "$#" -eq 1
+          py="$RUNNER_TEMP/dcf-installed/bin/python"
+          "$py" -m pip install "$1[celery]" 'celery[redis]>=5.7,<5.8'
+          "$py" -m pip check
+          "$py" -I tests/test_migration_celery.py contract
       - name: Type-check package and tests including optional integrations
         run: ty check --error-on-warning --python "$RUNNER_TEMP/dcf-installed/bin/python" src tests
