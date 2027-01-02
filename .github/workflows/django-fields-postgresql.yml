@@ -69,6 +69,8 @@ jobs:
             "$1" "Django$DJANGO_RANGE" 'psycopg[binary]>=3.3.11,<4'
           "$py" -m pip check
           timeout --kill-after=5s 90s "$py" -I tests/test_django_fields.py postgresql
+          timeout --kill-after=5s 90s "$py" -I tests/test_django_fields.py postgresql-batch
+          timeout --kill-after=5s 90s "$py" -I tests/test_queryset_batch_postgresql.py
           timeout --kill-after=5s 120s "$py" -I tests/test_migration_row.py postgresql
           timeout --kill-after=5s 120s "$py" -I tests/test_migration_runner.py postgresql
           timeout --kill-after=5s 120s "$py" -I tests/test_migration_dispatch.py postgresql
@@ -143,3 +145,5 @@ jobs:
           unzip -q "$directory/$archive" vault -d "$directory"
           DCF_TEST_VAULT_BINARY="$directory/vault" DCF_TEST_PQC_TLS=1 \
             timeout --kill-after=5s 90s "$py" -I tests/test_migration_vault_live.py
+          DCF_TEST_VAULT_BINARY="$directory/vault" \
+            timeout --kill-after=5s 90s "$py" -I tests/test_queryset_batch_postgresql.py vault

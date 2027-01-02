@@ -52,9 +52,7 @@ class VaultBatch:
 
     @property
     def response_limit(self) -> int:
-        # A legitimate encrypt reply adds key version, nonce/tag overhead and
-        # key/reference framing. Allow a generous but bounded response expansion.
-        return 64 * 1024 + 8 * len(self.body)
+        return response_limit_for_body_size(len(self.body))
 
     def fail(self, reason: BatchFailureReason) -> BatchOperationError:
         return BatchOperationError(self.indices, reason=reason)
@@ -137,22 +135,47 @@ def _preflight(
 ) -> None:
     """Check every single-row wire size and format before dispatch."""
     encrypt = operation == "encrypt"
-    item_field = _PLAINTEXT if encrypt else _CIPHERTEXT
-    framing = (
-        len(START + item_field + _REFERENCE + _row_end(operation, key_version) + END)
-        + _PREFIX_BYTES
-    )
     for index, value in enumerate(values):
         if not is_bytes(value):
             raise TypeError("Every batch item must be bytes.")
         # Check the final single-row frame before allocating Base64 or decoding a
         # purported ciphertext. Invalid types/formats never dispatch a partial batch.
-        length = bytes.__len__(value)
-        value_length = 4 * ((length + 2) // 3) if encrypt else length
-        if framing + value_length + len(str(index)) > byte_limit:
+        if not fits_item(bytes.__len__(value), index, byte_limit, operation, key_version):
             raise BatchOperationError((index,), reason=BatchFailureReason.OPERATION_FAILED)
         if not encrypt and not vault._is_native_token(value):
             raise BatchOperationError((index,), reason=BatchFailureReason.INVALID_CIPHERTEXT)
+
+
+def _item_body_size(length: int, index: int, operation: _Operation, key_version: int | None) -> int:
+    encrypt = operation == "encrypt"
+    item_field = _PLAINTEXT if encrypt else _CIPHERTEXT
+    framing = (
+        len(START + item_field + _REFERENCE + _row_end(operation, key_version) + END)
+        + _PREFIX_BYTES
+    )
+    value_length = 4 * ((length + 2) // 3) if encrypt else length
+    return framing + value_length + len(str(index))
+
+
+def fits_item(
+    length: int, index: int, byte_limit: int, operation: _Operation, key_version: int | None
+) -> bool:
+    return _item_body_size(length, index, operation, key_version) <= byte_limit
+
+
+def response_limit_for_body_size(length: int) -> int:
+    # A legitimate encrypt reply adds key version, nonce/tag overhead and
+    # key/reference framing. Allow a generous but bounded response expansion.
+    return 64 * 1024 + 8 * length
+
+
+def item_response_bound(
+    length: int, index: int, byte_limit: int, operation: _Operation, key_version: int | None
+) -> int | None:
+    size = _item_body_size(length, index, operation, key_version)
+    # A multi-item body is no bigger than the sum of its complete single-item
+    # bodies. The same holds for admitted HTTP response sizes over any split.
+    return response_limit_for_body_size(size) if size <= byte_limit else None
 
 
 def plan(

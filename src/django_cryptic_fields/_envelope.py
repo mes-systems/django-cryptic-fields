@@ -62,6 +62,10 @@ class _BatchPreflight(Protocol):
     def __call__(self, values: tuple[bytes, ...], *, encrypt: bool) -> None: ...
 
 
+class _BatchItemBound(Protocol):
+    def __call__(self, length: int, index: int, *, encrypt: bool) -> int | None: ...
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class _Binding:
     route: RouteIdentity
@@ -71,6 +75,7 @@ class _Binding:
     check_ciphertext: Callable[[bytes], None]
     ciphertext_size: Callable[[int], int] | None = None
     check_batch: _BatchPreflight | None = None
+    batch_item_bound: _BatchItemBound | None = None
 
 
 def _bind(
@@ -110,6 +115,7 @@ def _bind(
                 prefix_size,
                 backend._preflight_envelope_ciphertext,
                 check_batch=backend._preflight_envelope_batch,
+                batch_item_bound=backend._envelope_batch_item_bound,
             )
     if route.suite is EnvelopeSuite.XCHACHA20_POLY1305:
         from .xchacha import XChaCha20Poly1305Backend
@@ -440,6 +446,48 @@ class EnvelopeBackend:
             planned.append(group)
 
         return tuple(planned)
+
+    def _has_native_sync_batch(self, *, encrypt: bool) -> bool:
+        if encrypt:
+            return self._registry._has_native_sync_batch(self._keyring.active_alias)
+        return any(self._registry._has_native_sync_batch(alias) for alias in self._bindings)
+
+    def _batch_item_cost(
+        self, value: bytes, index: int, *, encrypt: bool, storage_prefix_bytes: int
+    ) -> tuple[int, int] | None:
+        """Local ORM admission: input bytes and upper bound on result bytes.
+
+        None denotes a native single-item wire budget, not a provider failure.
+        Keep DCF batch output limits independent of scalar-value limits.
+        """
+        if encrypt:
+            binding = self._bindings[self._keyring.active_alias]
+            sized_output = self._encryption_size(binding, value)
+            if (
+                storage_prefix_bytes
+                and sized_output is not None
+                and sized_output + storage_prefix_bytes > self._limits.max_token_bytes
+            ):
+                raise ValueError("Blind indexed token exceeds DCF field byte limit.")
+            output = sized_output or self._limits.max_token_bytes
+            native_size = binding.inner_prefix_size + len(value)
+        else:
+            item = self._prepare(value, encrypt=False)
+            binding = item.binding
+            native_size = len(item.value)
+            # All shipped local routes with known ciphertext sizing expand
+            # their input. This also covers Fernet's ambiguous padding.
+            output = self._limits.max_plaintext_bytes
+            if binding.ciphertext_size is not None:
+                output = min(output, native_size)
+        if binding.batch_item_bound is not None:
+            native_output = binding.batch_item_bound(native_size, index, encrypt=encrypt)
+            if native_output is None:
+                return None
+            # This is a conservative share of the aggregate transport bound,
+            # not a bound on a specific result inside a multi-item response.
+            output = native_output + (len(binding.header) if encrypt else 0)
+        return len(value), output
 
     def _plan_sequence(self, values: Sequence[bytes], *, encrypt: bool) -> tuple[_Group, ...]:
         return self._plan(self._snapshot(values, encrypt=encrypt), encrypt=encrypt)
