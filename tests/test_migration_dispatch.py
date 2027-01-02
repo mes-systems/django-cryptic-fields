@@ -243,6 +243,231 @@ class _DispatchContract(unittest.TestCase):
         self.assertTrue(self._process(dispatch.reserve_publications("default")[0]))
         self.assertEqual(runner.status("default", job_id).scanned, 4)
 
+    def test_short_valid_slice_makes_progress_and_releases_capacity_to_waiting_job(self):
+        dispatch, runner, schedule, jobs, _ = _components()
+        self._source(3)
+        limits = dispatch.DispatchLimits(
+            batch_size=3, rate_limit=4, max_duration=1, max_in_flight=1
+        )
+        primary = dispatch.enqueue_job(self._spec(), limits=limits).job_id
+        waiting = dispatch.enqueue_job(self._spec(), limits=limits).job_id
+        epoch = runner._db_now("default")
+        elapsed = 0.0
+        encrypt, decrypt = AESGCMBackend.encrypt, AESGCMBackend.decrypt
+        calls = []
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def scalar(fn, name):
+            def run(backend, value):
+                calls.append((name, 1))
+                sleep(0.39)
+                return fn(backend, value)
+
+            return run
+
+        def batch(fn, name):
+            def run(backend, values):
+                calls.append((name, len(values)))
+                sleep(0.39)
+                return [fn(backend, value) for value in values]
+
+            return run
+
+        with (
+            patch.object(
+                AESGCMBackend, "decrypt_many", batch(decrypt, "batch decrypt"), create=True
+            ),
+            patch.object(
+                AESGCMBackend, "encrypt_many", batch(encrypt, "batch encrypt"), create=True
+            ),
+            patch.object(AESGCMBackend, "decrypt", scalar(decrypt, "scalar decrypt")),
+            patch.object(AESGCMBackend, "encrypt", scalar(encrypt, "scalar encrypt")),
+            patch.object(runner, "_db_now", lambda _: epoch + timedelta(seconds=elapsed)),
+            patch.object(runner, "monotonic", lambda: elapsed),
+            patch.object(dispatch, "monotonic", lambda: elapsed),
+            patch.object(runner, "sleep", sleep),
+        ):
+            (publication,) = dispatch.reserve_publications("default")
+            self.assertEqual(publication.job_id, primary)
+            self.assertTrue(self._process(publication))
+            self.assertFalse(self._process(publication))
+            self.assertEqual(jobs.objects.get(pk=primary).scanned, 1)
+            self.assertEqual(jobs.objects.get(pk=primary).cursor, "private-fixture-0")
+            self.assertIsNone(schedule.objects.get(pk=primary).batch_start_scanned)
+            self.assertEqual(schedule.objects.get(pk=primary).attempts, 0)
+            self.assertEqual(dispatch.reserve_publications("default")[0].job_id, waiting)
+            self.assertEqual(calls[:2], [("scalar decrypt", 1), ("scalar encrypt", 1)])
+            self.assertFalse(any(name.startswith("batch") for name, _ in calls))
+
+    def test_native_deadline_fallback_releases_waiting_capacity_on_next_generation(self):
+        dispatch, runner, schedule, jobs, _ = _components()
+        self._source(3)
+        limits = dispatch.DispatchLimits(
+            batch_size=3, rate_limit=4, max_duration=3, max_in_flight=1
+        )
+        primary = dispatch.enqueue_job(self._spec(), limits=limits).job_id
+        waiting = dispatch.enqueue_job(self._spec(), limits=limits).job_id
+        epoch = runner._db_now("default")
+        elapsed = 0.0
+        encrypt, decrypt = AESGCMBackend.encrypt, AESGCMBackend.decrypt
+        calls = []
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def scalar(fn, name):
+            def run(backend, value):
+                calls.append((name, 1))
+                sleep(0.39)
+                return fn(backend, value)
+
+            return run
+
+        def batch(fn, name, latency):
+            def run(backend, values):
+                calls.append((name, len(values)))
+                sleep(latency)
+                return [fn(backend, value) for value in values]
+
+            return run
+
+        with (
+            patch.object(
+                AESGCMBackend, "decrypt_many", batch(decrypt, "batch decrypt", 2.9), create=True
+            ),
+            patch.object(
+                AESGCMBackend, "encrypt_many", batch(encrypt, "batch encrypt", 0.39), create=True
+            ),
+            patch.object(AESGCMBackend, "decrypt", scalar(decrypt, "scalar decrypt")),
+            patch.object(AESGCMBackend, "encrypt", scalar(encrypt, "scalar encrypt")),
+            patch.object(runner, "_db_now", lambda _: epoch + timedelta(seconds=elapsed)),
+            patch.object(runner, "monotonic", lambda: elapsed),
+            patch.object(dispatch, "monotonic", lambda: elapsed),
+            patch.object(runner, "sleep", sleep),
+        ):
+            (first,) = dispatch.reserve_publications("default")
+            self.assertEqual(first.job_id, primary)
+            self.assertTrue(self._process(first))
+            self.assertFalse(self._process(first))
+            report = runner.status("default", primary)
+            self.assertEqual(
+                (report.state, report.last_error, report.scanned), ("ready", "window_deadline", 0)
+            )
+            plan = schedule.objects.get(pk=primary)
+            self.assertEqual((plan.batch_start_scanned, plan.attempts), (0, 1))
+            self.assertEqual(calls, [("batch decrypt", 2)])
+            elapsed += 1800  # Durable publication cooldown, not wall-clock sleep.
+            calls.clear()
+            (second,) = dispatch.reserve_publications("default")
+            self.assertEqual(second.job_id, primary)
+            self.assertNotEqual(second.batch_id, first.batch_id)
+            self.assertFalse(self._process(first))
+            self.assertTrue(self._process(second))
+            self.assertEqual(jobs.objects.get(pk=primary).scanned, 3)
+            self.assertIsNone(schedule.objects.get(pk=primary).batch_start_scanned)
+            self.assertEqual(schedule.objects.get(pk=primary).attempts, 0)
+            self.assertEqual(calls, [("scalar decrypt", 1), ("scalar encrypt", 1)] * 3)
+            self.assertEqual(dispatch.reserve_publications("default")[0].job_id, waiting)
+
+    def test_lost_native_window_with_zero_checkpoint_recovers_by_scalar_new_claim(self):
+        dispatch, runner, schedule, jobs, _ = _components()
+        self._source(3)
+        job_id = self._enqueue(batch=3)
+        (old,) = dispatch.reserve_publications("default")
+        decrypt, encrypt = AESGCMBackend.decrypt, AESGCMBackend.encrypt
+        calls = []
+
+        def batch(fn, name):
+            def run(backend, values):
+                calls.append((name, len(values)))
+                return [fn(backend, value) for value in values]
+
+            return run
+
+        def scalar(fn, name):
+            def run(backend, value):
+                calls.append((name, 1))
+                return fn(backend, value)
+
+            return run
+
+        with (
+            patch.object(
+                AESGCMBackend, "decrypt_many", batch(decrypt, "batch decrypt"), create=True
+            ),
+            patch.object(
+                AESGCMBackend, "encrypt_many", batch(encrypt, "batch encrypt"), create=True
+            ),
+            patch.object(AESGCMBackend, "decrypt", scalar(decrypt, "scalar decrypt")),
+            patch.object(AESGCMBackend, "encrypt", scalar(encrypt, "scalar encrypt")),
+        ):
+            with (
+                patch.object(runner, "_apply_row", side_effect=_WorkerLost),
+                self.assertRaises(_WorkerLost),
+            ):
+                self._process(old)
+            self.assertEqual(calls, [("batch decrypt", 3), ("batch encrypt", 3)])
+            self.assertEqual(jobs.objects.get(pk=job_id).scanned, 0)
+            self._age(job_id, worker=True)
+            (fresh,) = dispatch.reserve_publications("default")
+            self.assertEqual(schedule.objects.get(pk=job_id).attempts, 2)
+            self.assertFalse(self._process(old))
+            calls.clear()
+            self.assertTrue(self._process(fresh))
+            self.assertEqual(calls, [("scalar decrypt", 1), ("scalar encrypt", 1)] * 3)
+            self.assertEqual(jobs.objects.get(pk=job_id).scanned, 3)
+
+    def test_lost_native_window_recovers_only_the_original_publication_remainder(self):
+        dispatch, runner, schedule, job, _ = _components()
+        self._source(5)
+        job_id = self._enqueue(batch=3)
+        (old,) = dispatch.reserve_publications("default")
+        write_sizes = []
+        apply_row = runner._apply_row
+
+        def decrypt(backend, values):
+            return [backend.decrypt(value) for value in values]
+
+        def encrypt(backend, values):
+            write_sizes.append(len(values))
+            return [backend.encrypt(value) for value in values]
+
+        def committed_then_lost(*args, **kwargs):
+            apply_row(*args, **kwargs)
+            raise _WorkerLost
+
+        def first_storage():
+            with connections["default"].cursor() as cur:
+                table = connections["default"].ops.quote_name(self.entry._meta.db_table)
+                cur.execute(f"SELECT secret FROM {table} WHERE id = %s", ["private-fixture-0"])
+                return bytes(cur.fetchone()[0])
+
+        with (
+            patch.object(AESGCMBackend, "decrypt_many", decrypt, create=True),
+            patch.object(AESGCMBackend, "encrypt_many", encrypt, create=True),
+        ):
+            with (
+                patch.object(runner, "_apply_row", committed_then_lost),
+                self.assertRaises(_WorkerLost),
+            ):
+                self._process(old)
+            first = first_storage()
+            self.assertEqual(job.objects.get(pk=job_id).scanned, 1)
+            self.assertEqual(schedule.objects.get(pk=job_id).batch_start_scanned, 0)
+            self._age(job_id, worker=True)
+            (recovered,) = dispatch.reserve_publications("default")
+            self.assertFalse(self._process(old))
+            self.assertTrue(self._process(recovered))
+            self.assertFalse(self._process(recovered))
+            self.assertEqual(first_storage(), first)
+            self.assertEqual(write_sizes, [3, 2])
+            self.assertEqual(runner.status("default", job_id).scanned, 3)
+            self.assertIsNone(schedule.objects.get(pk=job_id).batch_start_scanned)
+
     def test_final_checkpoint_survives_exhausted_attempt_and_does_not_repeat(self):
         dispatch, runner, schedule, _, _ = _components()
         self._source(2)

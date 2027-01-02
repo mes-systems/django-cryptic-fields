@@ -303,7 +303,13 @@ def process_batch(
         if start is None or not 0 <= job.scanned - start <= limits.batch_size:
             raise runner.MigrationRunnerError("Invalid durable background checkpoint.")
         remaining = limits.batch_size - (job.scanned - start)
-        claim = runner._claim_locked(using, lease, job, now)
+        claim = runner._claim_locked(
+            using,
+            lease,
+            job,
+            now,
+            recover_without_progress=plan.attempts > 1 and job.scanned == start,
+        )
         # Consuming the publication and taking the shared lease commit
         # together. A lost task must be replaced by reconciliation rather
         # than by an unbounded frenzy of redelivered copies.

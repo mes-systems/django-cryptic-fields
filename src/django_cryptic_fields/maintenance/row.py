@@ -8,6 +8,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
+from django.apps import apps
 from django.conf import settings
 from django.core.exceptions import FieldDoesNotExist, ValidationError
 from django.db import (
@@ -340,6 +341,7 @@ def _storage(spec: RowMigration, pk: object) -> _Storage:
 class _Unavailable(Enum):
     MISSING = 0
     OVERSIZED = 1
+    WINDOW_FULL = 2
 
 
 _Raw = bytes | None | _Unavailable
@@ -365,27 +367,144 @@ class _Policy:
             return False
 
 
-def _read(storage: _Storage, limit: int, *, lock: bool = False) -> _Raw:
+class _ScopeChanged(Exception):
+    """The active scan is no longer bound to its original configuration."""
+
+
+class _DispatchDeferred(Exception):
+    """The runner's cooperative deadline refused the next crypto phase."""
+
+
+def _pk_signature(field: models.Field) -> tuple[object, ...]:
+    return (field.name, field.attname, field.max_length, getattr(field, "db_collation", None))
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _BoundScope:
+    """One scan's application storage and policy, captured before any resolver."""
+
+    spec: RowMigration
+    model_label: str
+    pk_field: models.Field
+    pk_signature: tuple[object, ...]
+    storage: _Storage
+    policy: _Policy
+
+    @classmethod
+    def read(cls, spec: RowMigration) -> _BoundScope:
+        field, pk, db = _scope(spec)
+        meta = cast(Any, spec.model)._meta
+        storage = _Storage(
+            db,
+            field,
+            _field_signature(field),
+            _quote(meta.db_table),
+            _quote(field.column),
+            _quote(pk.column),
+            None,
+        )
+        return cls(spec, meta.label_lower, pk, _pk_signature(pk), storage, _Policy.read())
+
+    def unchanged(self) -> bool:
+        spec = self.spec
+        try:
+            meta = cast(Any, spec.model)._meta
+            return (
+                self.policy.unchanged()
+                and connections[spec.using] is self.storage.db
+                and meta.label_lower == self.model_label
+                and apps.get_model(self.model_label) is spec.model
+                and meta.pk is self.pk_field
+                and _pk_signature(self.pk_field) == self.pk_signature
+                and self.storage.field_unchanged(spec)
+            )
+        except (ConfigurationError, ConnectionDoesNotExist, LookupError):
+            return False
+
+    def check(self) -> None:
+        # Pure metadata/settings checks are safe inside a fence transaction.
+        if not self.unchanged():
+            raise _ScopeChanged
+
+    def for_pk(self, pk: object) -> _Storage:
+        self.check()
+        original = self.storage
+        _outside_transaction(original.db)
+        _no_debug_sql(original.db)
+        prepared_pk = _prepare_pk(pk, self.pk_field, original.db)
+        self.check()
+        return _Storage(
+            original.db,
+            original.field,
+            original.signature,
+            original.table,
+            original.column,
+            original.pk_column,
+            prepared_pk,
+        )
+
+    def resolve(self, expected: EnvelopeBackend | None = None) -> EnvelopeBackend:
+        self.check()
+        try:
+            envelope = _configured_envelope(self.spec, self.storage.field, self.storage.db)
+        except ConfigurationError:
+            if expected is not None:
+                raise _ScopeChanged from None
+            raise
+        finally:
+            # Resolver code is arbitrary application code. It may change a
+            # setting or model while still returning the previous envelope.
+            self.check()
+        if expected is not None and not _same_binding(envelope, expected):
+            raise _ScopeChanged
+        return envelope
+
+
+def _same_binding(current: EnvelopeBackend, expected: EnvelopeBackend) -> bool:
+    return (
+        current._keyring.active == expected._keyring.active
+        and current._keyring.routes == expected._keyring.routes
+        and current._limits == expected._limits
+    )
+
+
+def _read(
+    storage: _Storage, limit: int, *, lock: bool = False, remaining: int | None = None
+) -> _Raw:
     # Limit what crosses the driver boundary, not just what we decrypt after a
     # potentially unbounded allocation. Preserve absence, SQL NULL and an
     # oversized non-NULL value as three distinct states.
     _no_debug_sql(storage.db)
     column = storage.column
     tail = " FOR UPDATE" if lock else ""
+    length = f"pg_catalog.octet_length({column})"
+    projection = f"{column} IS NULL"
+    if remaining is not None and remaining < limit:
+        # Distinguish an exhausted window from genuinely oversized storage.
+        # Avoid materializing a raw lookahead value outside the byte budget.
+        projection += f", {length} <= %s"
+        bindings = [remaining, limit, storage.pk]
+    else:
+        bindings = [limit, storage.pk]
     sql = (
-        f"SELECT CASE WHEN pg_catalog.octet_length({column}) <= %s THEN {column} END, "
-        f"{column} IS NULL FROM {storage.table} WHERE {storage.pk_column} = %s LIMIT 2{tail}"
+        f"SELECT CASE WHEN {length} <= %s THEN {column} END, "
+        f"{projection} FROM {storage.table} WHERE {storage.pk_column} = %s LIMIT 2{tail}"
     )
     with storage.db.cursor() as cursor:
-        cursor.execute(sql, [limit, storage.pk])
+        cursor.execute(sql, bindings)
         rows = cursor.fetchall()
     if not rows:
         return _Unavailable.MISSING
     if len(rows) != 1:
         raise MigrationStorageError()
-    value, null = rows[0]
+    value, null, *within_limit = rows[0]
     if value is None:
-        return None if null is True else _Unavailable.OVERSIZED
+        if null is True:
+            return None
+        if within_limit and within_limit[0] is True:
+            return _Unavailable.WINDOW_FULL
+        return _Unavailable.OVERSIZED
+    limit = min(limit, remaining) if remaining is not None else limit
     if type(value) is bytes and len(value) <= limit:
         return value
     if (
@@ -457,9 +576,10 @@ def _policy_current(
     except ConfigurationError:
         return False
     return (
-        current._keyring.active == spec.target
-        and current._keyring.routes == envelope._keyring.routes
-        and current._limits == envelope._limits
+        storage.field_unchanged(spec)
+        and policy.unchanged()
+        and current._keyring.active == spec.target
+        and _same_binding(current, envelope)
     )
 
 
@@ -479,13 +599,21 @@ def _crypto_failure(exc: Exception, *, reading: bool) -> CrypticFieldsError:
     return CrypticFieldsError("DCF migration cryptographic operation failed.")
 
 
+def _payload_route(
+    field: _EncryptedField[Any], envelope: EnvelopeBackend, token: bytes, payload: bytes
+) -> RouteIdentity:
+    field._prepare_plaintext(field._decode_payload(payload))
+    # Call only after authenticating the inner context and blind prefix.
+    route, _ = split_envelope(token, max_token_bytes=envelope._limits.max_token_bytes)
+    return route
+
+
 def _authenticate(
     storage: _Storage, envelope: EnvelopeBackend, raw: bytes
 ) -> tuple[RouteIdentity, bytes, bytes]:
     field = storage.field
     try:
         payload = field._decrypt_storage(raw, envelope)
-        field._prepare_plaintext(field._decode_payload(payload))
         prefix = (
             raw[:_PREFIX_BYTES]
             if isinstance(field, _EncryptedStringField) and field.blind_index is not None
@@ -493,9 +621,7 @@ def _authenticate(
         )
         # The outer identity is only considered after decrypt authenticated
         # the matching DCF inner identity, field policy and purpose.
-        route, _ = split_envelope(
-            raw[len(prefix) :], max_token_bytes=envelope._limits.max_token_bytes
-        )
+        route = _payload_route(field, envelope, raw[len(prefix) :], payload)
     except Exception as exc:  # noqa: BLE001 - never emit driver/backend/codec secrets
         error = _crypto_failure(exc, reading=True)
     else:
@@ -503,21 +629,25 @@ def _authenticate(
     raise error
 
 
+def _replacement(
+    spec: RowMigration, envelope: EnvelopeBackend, prefix: bytes, token: bytes
+) -> bytes:
+    limit = envelope._limits.max_token_bytes
+    if len(prefix) + len(token) > limit:
+        raise ValueError("DCF migration target token exceeds its configured limit.")
+    route, _ = split_envelope(token, max_token_bytes=limit)
+    if route != spec.target:
+        raise ConfigurationError("DCF migration target route changed.")
+    # Keep the existing authenticated blind prefix exactly. Encryption
+    # route migration neither resolves nor rotates the blind-index key.
+    return prefix + token
+
+
 def _replace(spec: RowMigration, envelope: EnvelopeBackend, prefix: bytes, payload: bytes) -> bytes:
     try:
-        token = envelope.encrypt(prefix + payload)
-        limit = envelope._limits.max_token_bytes
-        if len(prefix) + len(token) > limit:
-            raise ValueError("DCF migration target token exceeds its configured limit.")
-        route, _ = split_envelope(token, max_token_bytes=limit)
-        if route != spec.target:
-            raise ConfigurationError("DCF migration target route changed.")
+        return _replacement(spec, envelope, prefix, envelope.encrypt(prefix + payload))
     except Exception as exc:  # noqa: BLE001 - never emit provider input or output
         error = _crypto_failure(exc, reading=False)
-    else:
-        # Keep the existing authenticated blind prefix exactly. Encryption
-        # route migration neither resolves nor rotates the blind-index key.
-        return prefix + token
     raise error
 
 
@@ -529,7 +659,12 @@ class _Prepared:
 
 
 def _prepare(
-    spec: RowMigration, storage: _Storage, envelope: EnvelopeBackend, *, replace: bool
+    spec: RowMigration,
+    storage: _Storage,
+    envelope: EnvelopeBackend,
+    *,
+    replace: bool,
+    dispatch: Callable[[bool], bool] | None = None,
 ) -> _Prepared:
     try:
         raw = _read(storage, envelope._limits.max_token_bytes)
@@ -538,13 +673,15 @@ def _prepare(
     else:
         if raw is _Unavailable.MISSING:
             return _Prepared(raw, RowOutcome.MISSING)
-        if raw is _Unavailable.OVERSIZED:
-            raise InvalidCiphertextError(_INVALID_STORAGE)
         if raw is None:
             if not storage.field.null:
                 raise InvalidCiphertextError(_INVALID_STORAGE)
             return _Prepared(raw, RowOutcome.NULL)
+        if type(raw) is not bytes:
+            raise InvalidCiphertextError(_INVALID_STORAGE)
         _outside_transaction(storage.db)
+        if dispatch is not None and not dispatch(False):
+            raise _DispatchDeferred
         route, prefix, payload = _authenticate(storage, envelope, raw)
         _outside_transaction(storage.db)
         if route == spec.target:
@@ -552,6 +689,8 @@ def _prepare(
         if route != spec.source:
             return _Prepared(raw, RowOutcome.OTHER_ROUTE)
         if replace:
+            if dispatch is not None and not dispatch(True):
+                raise _DispatchDeferred
             replacement = _replace(spec, envelope, prefix, payload)
             _outside_transaction(storage.db)
             return _Prepared(raw, RowOutcome.MIGRATED, replacement)
@@ -574,10 +713,12 @@ def _configured_envelope(
     return envelope
 
 
-def _validate_spec(spec: RowMigration) -> None:
+def _validate_spec(spec: RowMigration, *, scope: _BoundScope | None = None) -> EnvelopeBackend:
     """Check current field/connection/writer configuration without row I/O."""
+    if scope is not None:
+        return scope.resolve()
     field, _, connection = _scope(spec)
-    _configured_envelope(spec, field, connection)
+    return _configured_envelope(spec, field, connection)
 
 
 def inspect_row(spec: RowMigration, pk: object) -> RowOutcome:
@@ -610,15 +751,58 @@ def _migrate_row(
     *,
     lock_job: Callable[[], None] | None = None,
     record: Callable[[RowOutcome], None] | None = None,
+    scope: _BoundScope | None = None,
+    expected: EnvelopeBackend | None = None,
+    dispatch: Callable[[EnvelopeBackend, bool], bool] | None = None,
 ) -> RowOutcome:
     # Private hooks are reserved for the runner's same-database fencing and
     # ledger. Both are database-only, executed inside the same transaction:
     # job lock first, then data lock, then checkpoint. Hook exceptions abort.
-    storage = _storage(spec, pk)
-    policy = _Policy.read()
-    envelope = _configured_envelope(spec, storage.field, storage.db)
-    prepared = _prepare(spec, storage, envelope, replace=True)
-    current = _policy_current(spec, storage, envelope, policy)
+    if scope is None:
+        storage = _storage(spec, pk)
+        policy = _Policy.read()
+        envelope = _configured_envelope(spec, storage.field, storage.db)
+    else:
+        storage = scope.for_pk(pk)
+        policy = scope.policy
+        envelope = scope.resolve(expected)
+
+    def gate(encrypt: bool) -> bool:
+        assert dispatch is not None
+        return dispatch(envelope, encrypt)
+
+    try:
+        prepared = _prepare(
+            spec, storage, envelope, replace=True, dispatch=gate if dispatch is not None else None
+        )
+    finally:
+        if scope is not None:
+            scope.check()
+    return _commit_prepared(
+        spec, storage, envelope, policy, prepared, lock_job, record, scope=scope
+    )
+
+
+def _commit_prepared(
+    spec: RowMigration,
+    storage: _Storage,
+    envelope: EnvelopeBackend,
+    policy: _Policy,
+    prepared: _Prepared,
+    lock_job: Callable[[], None] | None = None,
+    record: Callable[[RowOutcome], None] | None = None,
+    *,
+    scope: _BoundScope | None = None,
+) -> RowOutcome:
+    # The window runner still commits one exact row at a time through the
+    # original CAS, post-trigger readback and ledger transaction.
+    if (prepared.outcome is RowOutcome.MIGRATED) != (prepared.replacement is not None):
+        raise MigrationStorageError()
+    if scope is None:
+        current = _policy_current(spec, storage, envelope, policy)
+    else:
+        scope.resolve(envelope)
+        current = True
     _outside_transaction(storage.db)
     _no_debug_sql(storage.db)
     try:
@@ -626,10 +810,14 @@ def _migrate_row(
             _bound_lock_wait(storage.db)
             if lock_job is not None:
                 lock_job()
+            if scope is not None:
+                scope.check()
             if not current or not policy.unchanged() or not storage.field_unchanged(spec):
                 outcome = RowOutcome.POLICY_CHANGED
             else:
                 locked = _read(storage, envelope._limits.max_token_bytes, lock=True)
+                if scope is not None:
+                    scope.check()
                 if not policy.unchanged() or not storage.field_unchanged(spec):
                     outcome = RowOutcome.POLICY_CHANGED
                 elif locked is _Unavailable.MISSING:
@@ -640,8 +828,12 @@ def _migrate_row(
                     outcome = prepared.outcome
                     if prepared.replacement is not None:
                         _write(storage, prepared.replacement, envelope._limits.max_token_bytes)
+            if scope is not None:
+                scope.check()
             if record is not None:
                 record(outcome)
+            if scope is not None:
+                scope.check()
     except (DatabaseError, InterfaceError) as exc:
         error = _db_failure(exc)
     else:
