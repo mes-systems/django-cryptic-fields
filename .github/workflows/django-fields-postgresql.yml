@@ -59,3 +59,31 @@ jobs:
             "$1" "Django$DJANGO_RANGE" 'psycopg[binary]>=3.3.11,<4'
           "$py" -m pip check
           timeout --kill-after=5s 90s "$py" -I tests/test_django_fields.py postgresql
+          timeout --kill-after=5s 120s "$py" -I tests/test_migration_row.py postgresql
+          timeout --kill-after=5s 120s "$py" -I tests/test_migration_runner.py postgresql
+      - name: Require real PostgreSQL and strict Vault route migration together
+        if: matrix.python == '3.15'
+        env:
+          DCF_TEST_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+          VAULT_VERSION: '2.2.3'
+          # Same independently pinned archive as the existing Vault integration gate.
+          VAULT_ZIP_SHA256: '20510e55f84c231b78d216539fa0fc8e0116ce1e67ddd6b0f6d57eb730fc3216'
+        run: |
+          set -eu
+          py="$RUNNER_TEMP/dcf-fields-installed/bin/python"
+          set -- "$RUNNER_TEMP/dcf-fields-wheels/"*.whl
+          test "$#" -eq 1
+          test -f "$1"
+          "$py" -m pip install "$1[vault]"
+          "$py" -m pip check
+          directory="$RUNNER_TEMP/dcf-migration-vault"
+          mkdir -m 700 "$directory"
+          archive="vault_${VAULT_VERSION}_linux_amd64.zip"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --connect-timeout 15 --max-time 120 --retry 2 --retry-max-time 150 \
+            "https://releases.hashicorp.com/vault/$VAULT_VERSION/$archive" -o "$directory/$archive"
+          printf '%s  %s\n' "$VAULT_ZIP_SHA256" "$directory/$archive" | sha256sum --check --strict
+          unzip -q "$directory/$archive" vault -d "$directory"
+          DCF_TEST_VAULT_BINARY="$directory/vault" DCF_TEST_PQC_TLS=1 \
+            timeout --kill-after=5s 90s "$py" -I tests/test_migration_vault_live.py

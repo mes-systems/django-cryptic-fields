@@ -13,7 +13,9 @@ local classical RSA or ML-KEM-1024 HPKE, or Vault Transit (the `vault` extra).
 An explicit envelope adapter adds an authenticated storage format and logical
 key routing. The Django field API provides encrypted text, email/URL, binary,
 JSON and numeric columns, with an explicit opt-in blind equality API for text.
-Operational migration and key retirement tools are not included yet.
+An opt-in PostgreSQL maintenance app supports explicit logical-route migrations
+and a bounded, resumable synchronous runner. Native rewrap, background Celery
+dispatch and automatic key retirement are not included.
 
 ## Choosing an encryption backend (post-quantum guidance)
 
@@ -954,6 +956,188 @@ batches outside request paths. SQLite supports search/ordinary writes but refuse
 row-locked rebuilds. Stop old-version writers and verify database and recovery
 coverage before removing an old read key. No batch runner, plaintext migration,
 key retirement, or automatic rewrap is performed.
+
+## Operational maintenance: logical-route migration (E.0)
+
+The `django_cryptic_fields.maintenance` API is opt-in. E.0 handles **logical DCF
+routes** already provisioned in the field's authenticated envelope keyring. It
+supports authenticated, server-side decrypt/reencrypt to the configured active
+route, including local-to-Vault and Vault-to-local transitions when the current
+security policy permits both routes. It does not interpret legacy RST ciphertext;
+route identity includes suite, key ID and version. A Vault Transit native
+`vault:vN:` version is distinct from the DCF route version. Native same-Transit-key
+rewrap, changes to native key version on the same logical route, automatic
+background execution, and authoritative fleet/key-retirement inventory are not
+implemented by E.0. No automatic key deletion, secret rotation, deploy, worker,
+or scheduled task is started by importing or installing the package.
+
+### Prerequisites and safety contract
+
+1. Restore a database ciphertext backup and its separate recovery material in
+   an isolated environment, and verify both source and target key paths.
+2. Provision the target and stage it as a reader, then activate it for **new
+   writes** in the field's `DCF_FIELD_ENVELOPE_RESOLVER`. Keep the old reader.
+   Fence older writer processes and in-flight write policies before evaluating
+   migration completeness; never rebind a published route identity to different
+   key material. Do not change the field codec, policy, purpose, normalization,
+   or database schema during a job. A migration is not permission to relax the
+   configured PQC policy or use a write fallback.
+3. Run only on a supported PostgreSQL connection in autocommit with the
+   native driver idle (no Django atomic block or explicit SQL `BEGIN`). The migration
+   reads the raw stored binary value (not a Django-decrypted attribute),
+   authenticates its envelope/field codec and prepares any replacement **before**
+   taking a row lock. Within one short transaction it locks and re-reads the
+   exact row with `SELECT ... FOR UPDATE`, compares the current raw bytes to
+   the expected bytes, and writes the prepared ciphertext only if unchanged, then verifies the
+   stored replacement while the same lock is held. A rewriting SQL trigger
+   cannot count a different value as the committed replacement. E.0 refuses
+   user-deferrable triggers on the target relation/descendants. Arbitrary
+   cross-table or maintenance-table triggers that mutate the target value/PK
+   at commit, and concurrent schema/search-path changes, are unsupported.
+   It never encrypts an already-current row again. A conflict or deletion is
+   reported rather than overwriting a concurrent user write. Provider work,
+   rate-limit delays and configuration resolution are outside the row lock.
+   The maintenance transaction bounds lock waits to at most five seconds
+   (or a stricter existing server limit); configure finite provider and
+   autocommit database statement/transport timeouts separately.
+   Configuration identity must be stable; migration cannot fence a differently
+   configured application process or prove secret bytes have not been rebound.
+4. Disable Django debug/forced debug cursors and database/observability query
+   parameter logging for maintenance; never log row payloads, ciphertext, index
+   tokens, secret key material or provider exception contents. Protect the
+   maintenance tables and job metadata (including bounded keyset cursors) with
+   the same controls as the application data. No SQL or generic raw-storage
+   write interface is exposed to application callers.
+
+The single-row API can be used without installing the maintenance Django app:
+
+```python
+from django_cryptic_fields import EnvelopeSuite, RouteIdentity
+from django_cryptic_fields.maintenance.row import RowMigration, inspect_row, migrate_row
+
+spec = RowMigration(
+    model=Contact,
+    field_name="email",
+    using="default",
+    source=RouteIdentity(EnvelopeSuite.FERNET, "contact-old", 1),
+    target=RouteIdentity(EnvelopeSuite.AES_256_GCM, "contact-new", 2),
+)
+# The caller supplies and authorizes this exact model/field/PK. Inspection
+# authenticates stored data and performs no replacement or durable job write.
+status = inspect_row(spec, authorized_contact_pk)
+# Invoke only in a controlled maintenance task, not inside an atomic block.
+result = migrate_row(spec, authorized_contact_pk)
+```
+
+In strict PQC mode both routes must be allowed by the actual configured policy;
+for the illustrative Fernet source, migrate under an appropriately approved
+compatible policy before activation of a strict policy that refuses Fernet.
+Inspection and migration distinguish SQL NULL, a missing row, authenticated
+non-source/target values, and conflicts from errors. Failure does not turn
+ciphertext into an empty value. A blind-indexed field retains its exact
+already-authenticated blind prefix; independent blind-key rebuild/retirement is
+not performed. No legacy/unindexed/indexed reinterpretation is attempted.
+
+### Standalone synchronous runner
+
+Install `django_cryptic_fields.maintenance.apps.MaintenanceConfig` in
+`INSTALLED_APPS` **only** for deployments that need the durable runner, then
+explicitly create its control tables on the same PostgreSQL database as the
+field being migrated. Set `USE_TZ=True` for the runner lease clock. The row
+primitive supports ordinary unqualified table/column names, standard local
+scalar integer/UUID/text primary keys (not composite keys or proxy models);
+use a stable PostgreSQL schema/search path throughout the operation. The
+runner refuses text PKs above 1024 characters before processing that row
+rather than truncating an identifier or advancing the checkpoint:
+
+```shell
+python manage.py migrate dcf_maintenance --database default
+```
+
+This app has no mandatory Celery or Vault dependency. Choose a single canonical
+Django alias for each physical database and do not point different named aliases
+at the same maintenance tables. The job, fence, and target row share one
+transaction domain. A single valid fenced lease admits one synchronous runner
+per database; persistent database-local pacing spaces row reservation
+timestamps across jobs on that database. Commit/scheduling delays can still bunch
+actual provider starts, so this is not a hard calls-per-second cap. Pause/cancel fence future writes without releasing an unexpired
+lease until its holder drains or the lease expires. A provider request can
+finish after its lease expires; configure finite operation timeouts below the
+two-minute lease where feasible and do not equate fencing with cancellation
+of an external request. The job state is durable metadata, not a live
+process/health probe. This is not a distributed budget across aliases or Vault profiles.
+If application code leaves the maintenance connection in an open transaction,
+the runner refuses to write even its final bookkeeping in that transaction.
+Restore a clean connection; the previously committed lease remains recoverable
+after expiry. A refusal is not a committed pause.
+The job persists an immutable model/field/database/route identity, UUID, bounded
+keyset cursor, counters, state and sanitized error category. The replacement and
+its definitive checkpoint commit atomically, through internal ledger updates
+that do not dispatch Django model-save signals. Expired claims are recoverable;
+a stale worker cannot overwrite the row or advance the durable cursor.
+
+Use explicit **logical** route tokens `suite:key-id:version` (suite names as
+lowercase `EnvelopeSuite` members). First inspect one bounded read-only sample:
+
+```shell
+python manage.py crypto_rewrap --database default --model contacts.Contact --field email \
+  --from-key aes_256_gcm:contact-old:1 --to-key aes_256_gcm:contact-new:2 \
+  --batch-size 100 --rate-limit 20 --max-duration 30s --dry-run
+```
+
+For a live operator run after review, supply a fresh UUID generated and retained
+by the operator so even a process killed before printing a result can be resumed.
+For example (the values are illustrative logical identifiers, never secret keys):
+
+```shell
+python manage.py crypto_rewrap --database default --model contacts.Contact --field email \
+  --from-key aes_256_gcm:contact-old:1 --to-key aes_256_gcm:contact-new:2 \
+  --job-id "$JOB_ID" --batch-size 100 --rate-limit 20 --max-duration 30m
+```
+
+The job ID is printed before data processing. Subsequent invocations use the
+same database and UUID, not a new job:
+
+```shell
+python manage.py crypto_rewrap --database default --job-id "$JOB_ID" --status
+python manage.py crypto_rewrap --database default --job-id "$JOB_ID" --max-duration 30m
+python manage.py crypto_rewrap --database default --job-id "$JOB_ID" --pause
+python manage.py crypto_rewrap --database default --job-id "$JOB_ID" --resume --max-duration 30m
+python manage.py crypto_rewrap --database default --job-id "$JOB_ID" --cancel
+```
+
+Defaults: 100 primary keys per batch (range 1–1000), 20 paced row reservations
+per second (range 1–100; not a hard provider-start cap), cooperative
+30-minute invocation (maximum 1 hour; positive seconds,
+or `s`, `m`, `h`). Provider-specific transport timeouts remain required; a
+request already in flight can finish. A conflict retries a bounded number of
+times and pauses **without advancing past the conflicted row** when unresolved.
+Invalid ciphertext, a refused policy, backend unavailability or storage errors
+pause with a bounded category; inspect `--status` and resolve the condition
+before `--resume`. If a paused runner is still draining, retry the invocation
+after it has released its lease or expired. Never use the job output as a
+reason to destroy a key.
+
+A dry-run reads/authenticates a limited sample but neither writes encrypted
+data nor creates a durable job; it can call decrypt on the configured provider.
+It is not a complete inventory; do not run uncoordinated simultaneous
+dry-runs and writers because this read-only diagnostic does not claim the
+durable runner lease. The command emits JSON with UUID, counts and
+status (not PK/ciphertext/plaintext/key data); a `scan_finished` state means the
+bounded keyset traversal exhausted its current scope, **not** authoritative
+coverage of a live fleet. Schedule another explicit run only with the intended
+operator recovery plan, and retain the same job ID for interruption recovery.
+E.1 will provide optional bounded Celery dispatch; E.2 will add further rewrap
+capabilities and authoritative inventory/lifecycle operations.
+
+
+Even an exhausted scan is **not** authorization to retire or destroy a key.
+Conflicts, new rows inserted before a cursor, old writers, different fields or
+aliases, unrecognized ciphertext, and retained backups all require a separate
+complete authenticated inventory and recovery check. Preserve old decrypt-only
+keys, verify target decryptability, and keep recovery material in isolation.
+Only an explicit operator decision after those checks can retire a key; never
+infer absence of ciphertext from a prefix alone or an unavailable backend.
 
 ## Vault Transit (optional)
 
