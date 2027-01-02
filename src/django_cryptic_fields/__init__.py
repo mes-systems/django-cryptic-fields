@@ -2,6 +2,7 @@
 
 from typing import TYPE_CHECKING
 
+from ._blind_index import BlindIndexKeyring, BlindIndexNormalization
 from ._envelope import EnvelopeBackend, EnvelopeLimits
 from ._envelope_codec import EnvelopeSuite, RouteIdentity
 from ._keyring import KeyringSnapshot
@@ -18,6 +19,7 @@ from .errors import (
     BackendUnavailableError,
     BatchFailureReason,
     BatchOperationError,
+    BlindIndexCandidateLimitError,
     ConfigurationError,
     CrypticFieldsError,
     InvalidCiphertextError,
@@ -57,6 +59,9 @@ __all__ = [
     "BatchCryptoBackend",
     "BatchFailureReason",
     "BatchOperationError",
+    "BlindIndexCandidateLimitError",
+    "BlindIndexKeyring",
+    "BlindIndexNormalization",
     "ConfigurationError",
     "CrypticFieldsError",
     "CryptoBackend",

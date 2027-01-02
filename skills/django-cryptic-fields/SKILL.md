@@ -136,6 +136,17 @@ the default branch matches it.
   promise native async I/O or automatic batches. Verify real PostgreSQL and
   provider evidence before deployment; `dumpdata` is not a ciphertext backup,
   and fixture restore can clear omitted nullable encrypted fields.
+- For opted-in blind text indexes, use a separately provisioned 32-byte HMAC
+  keyring and an explicit normalization policy. Keep equality authorization in
+  an ordinary row-filtered queryset (no ranking, grouping or distinct-on) and
+  use `find_blind_matches` to decrypt and verify candidates. Its immutable
+  primary-key/value snapshots do not authorize a later model lookup. Never treat
+  raw `BlindIndexPrefix` equality as a match or a uniqueness check.
+  Equality/frequency leaks within a field/version, including across tenants.
+  Stage read keys before write activation and verify coverage before retirement.
+  PostgreSQL rebuild locks and rewrites one trusted row. Add a new nullable
+  indexed column for populated fields; never reinterpret old ciphertext as
+  indexed. See README § **Opt-in blind equality for text fields**.
 - For numeric fields, pass exact logical types: bounded signed ints (not bool),
   finite float or exact finite Decimal with the declared precision and scale.
   Never use float to migrate Decimal or silently quantize a value. Binary takes

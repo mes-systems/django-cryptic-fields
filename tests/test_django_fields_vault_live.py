@@ -27,15 +27,18 @@ def _exercise(case):
     import django
     from django import conf, db
     from django.db import models
+    from django.test import override_settings
 
     from django_cryptic_fields import (
         BackendUnavailableError,
+        BlindIndexKeyring,
         EncryptedTextField,
         EnvelopeBackend,
         EnvelopeSuite,
         KeyringSnapshot,
         RouteIdentity,
     )
+    from django_cryptic_fields.blind_indexes import find_blind_matches
     from django_cryptic_fields.vault import (
         VaultProfile,
         VaultTransitBackend,
@@ -107,17 +110,24 @@ def _exercise(case):
                 objects = models.Manager()
                 secret = EncryptedTextField(policy="vault-field", purpose="approved", null=True)
                 rejected = EncryptedTextField(policy="vault-field", purpose="refused", null=True)
+                indexed = EncryptedTextField(
+                    policy="vault-field", purpose="blind", blind_index="ascii-ci", null=True
+                )
 
                 class Meta:
                     app_label = "dcf_vault_fields"
                     db_table = table_name
 
             profile = VaultProfile(address=origin, token=token, ca_bundle=str(work / "ca.pem"))
-            for key in keys:
+            for purpose, key in (
+                ("approved", "approved"),
+                ("refused", "refused"),
+                ("blind", "approved"),
+            ):
                 route = RouteIdentity(EnvelopeSuite.VAULT_TRANSIT, key, 1)
-                envelopes[key] = EnvelopeBackend(
+                envelopes[purpose] = EnvelopeBackend(
                     policy_id="vault-field",
-                    purpose=key,
+                    purpose=purpose,
                     keyring=KeyringSnapshot(active=route, routes={route: "vault"}),
                     backends={"vault": VaultTransitBackend(profile, key=key)},
                 )
@@ -156,6 +166,25 @@ def _exercise(case):
                 case.assertFalse(any(path.startswith(operations) for path in after))
                 case.assertEqual(Record.objects.count(), 3)
                 case.assertEqual(Record.objects.filter(rejected__isnull=False).count(), 0)
+
+                blind = BlindIndexKeyring(active_version=1, keys={1: bytes(range(32))})
+                with override_settings(DCF_FIELD_BLIND_INDEX_RESOLVER=lambda *_: blind):
+                    first = Record.objects.create(indexed="Find Me")
+                    second = Record.objects.create(indexed="Find Me")
+                    matched = find_blind_matches(Record.objects.all(), "indexed", "FIND ME")
+                    case.assertCountEqual([row.pk for row in matched], [first.pk, second.pk])
+                with db.connection.cursor() as cursor:
+                    cursor.execute(
+                        f"SELECT indexed FROM {table} WHERE indexed IS NOT NULL ORDER BY id"
+                    )
+                    left, right = [row[0] for row in cursor.fetchall()]
+                # The blind index is the documented 44-byte prefix. The tail
+                # must still be a randomized native Vault Transit envelope.
+                case.assertEqual(left[:44], right[:44])
+                case.assertTrue(left[44:] != right[44:])
+                case.assertTrue(b"vault:v1:" in left[44:] and b"vault:v1:" in right[44:])
+                with override_settings(DCF_FIELD_BLIND_INDEX_RESOLVER=None):
+                    case.assertEqual(Record.objects.get(pk=first.pk).indexed, "Find Me")
             finally:
                 close_vault_clients()
                 db.connections.close_all()

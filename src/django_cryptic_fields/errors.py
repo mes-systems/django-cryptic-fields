@@ -13,6 +13,10 @@ class ConfigurationError(CrypticFieldsError):
     """An encryption backend or registry is not configured correctly."""
 
 
+class BlindIndexCandidateLimitError(CrypticFieldsError):
+    """A blinded equality search exceeded its verification budget."""
+
+
 class InvalidCiphertextError(CrypticFieldsError):
     """Ciphertext is invalid or does not authenticate with the chosen backend."""
 

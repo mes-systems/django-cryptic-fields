@@ -1,5 +1,6 @@
 from django_cryptic_fields import (
     BackendRegistry,
+    BlindIndexKeyring,
     EncryptedBinaryField,
     EncryptedCharField,
     EncryptedDecimalField,
@@ -37,3 +38,11 @@ def reject_decimal_scale() -> None:
     EncryptedDecimalField(
         policy="billing", purpose="invoice.amount", max_digits=18, decimal_places="4"
     )
+
+
+def reject_index_key() -> None:
+    BlindIndexKeyring(active_version=1, keys={1: "not bytes"})
+
+
+def reject_index_normalization() -> None:
+    EncryptedTextField(policy="billing", purpose="invoice.search", blind_index="unsupported")

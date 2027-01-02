@@ -9,6 +9,8 @@ from django_cryptic_fields import (
     AsyncBatchCryptoBackend,
     AsyncCryptoBackend,
     BackendRegistry,
+    BlindIndexKeyring,
+    BlindIndexNormalization,
     BatchCryptoBackend,
     CryptoBackend,
     EncryptedBigIntegerField,
@@ -37,6 +39,8 @@ from django_cryptic_fields import (
     RSAOAEPEncryptor,
     XChaCha20Poly1305Backend,
 )
+from django.db.models import QuerySet
+from django_cryptic_fields.blind_indexes import BlindIndexMatch, find_blind_matches
 from django_cryptic_fields.vault import VaultTransitBackend
 
 
@@ -197,3 +201,17 @@ def field_conversion_contracts() -> None:
         ).to_python(Decimal("1.2300")),
         Decimal | None,
     )
+
+
+def blind_index_contract(queryset: QuerySet, provisioned_key: bytes) -> None:
+    policy: BlindIndexNormalization = "exact"
+    assert_type(BlindIndexKeyring(active_version=1, keys={1: provisioned_key}), BlindIndexKeyring)
+    assert_type(
+        EncryptedTextField(policy="billing", purpose="invoice.search", blind_index=policy),
+        EncryptedTextField,
+    )
+    for match in assert_type(
+        find_blind_matches(queryset, "reference", "test"), list[BlindIndexMatch]
+    ):
+        assert_type(match.pk, object)
+        assert_type(match.value, str)
