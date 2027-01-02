@@ -69,6 +69,28 @@ def approved_latest(data: object, key: str) -> int:
     return latest
 
 
+def approve_rewrap_policy(data: dict[str, object], key: str, source: int, target: int) -> None:
+    available = data.get("min_available_version")
+    decrypt = data.get("min_decryption_version")
+    encrypt = data.get("min_encryption_version")
+    entries = data.get("keys")
+    if (
+        approved_latest(data, key) != target
+        or data.get("type") != _TYPE
+        or data.get("supports_encryption") is not True
+        or data.get("supports_decryption") is not True
+        or type(available) is not int
+        or not 0 <= available <= source
+        or type(decrypt) is not int
+        or not 0 <= decrypt <= source
+        or type(encrypt) is not int
+        or not 0 <= encrypt <= target
+        or not isinstance(entries, dict)
+        or type(entries.get(str(source))) is not int
+    ):
+        _deny()
+
+
 def approve_version(data: object, key: str, version: int) -> None:
     """Require the requested version, never trust cumulative capabilities or timestamps."""
     _version(version)

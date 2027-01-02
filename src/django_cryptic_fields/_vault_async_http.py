@@ -202,7 +202,7 @@ class VaultAsyncHTTP:
 
     async def batch(self, mount: str, key: str, batch: VaultBatch, token: str) -> list[bytes]:
         VaultProfile._require_current_policy(self.profile)
-        op = "encrypt" if batch.encrypt else "decrypt"
+        op = batch.operation
         status: int | None = None
 
         async def receive() -> tuple[int, bytes]:

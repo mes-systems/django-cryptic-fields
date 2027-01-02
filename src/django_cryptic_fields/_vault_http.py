@@ -223,6 +223,14 @@ class VaultHTTP:
             _vault_pqc.approve_version(self._metadata(f"{path}/{version}"), key, version)
         return latest
 
+    def approve_rewrap(self, mount: str, key: str, source: int, target: int) -> None:
+        VaultProfile._require_current_policy(self.profile)
+        path = f"/v1/{mount}/keys/{key}"
+        _vault_pqc.approve_rewrap_policy(self._metadata(path), key, source, target)
+        if self.profile._strict_pqc:
+            # Do not infer the type of a historical key from its creation timestamp.
+            _vault_pqc.approve_version(self._metadata(f"{path}/{source}"), key, source)
+
     def call(self, mount: str, key: str, value: str, encrypt: bool) -> str:
         VaultProfile._require_current_policy(self.profile)
         strict = self.profile._strict_pqc
@@ -252,7 +260,7 @@ class VaultHTTP:
 
     def batch(self, mount: str, key: str, batch: VaultBatch) -> list[bytes]:
         VaultProfile._require_current_policy(self.profile)
-        op = "encrypt" if batch.encrypt else "decrypt"
+        op = batch.operation
         status = None
         retryable = False
         try:

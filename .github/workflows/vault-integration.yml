@@ -71,6 +71,7 @@ jobs:
           suites = (
               "test_vault_live.DisposableVaultTests",
               "test_vault_batch_live.DisposableVaultBatchTests",
+              "test_vault_rewrap_live.DisposableVaultRewrapTests",
               "test_vault_pqc_live.DisposableVaultPQCTests",
               "test_django_fields_vault_live.DisposableVaultFieldsTests",
               "test_pqc_fallback_contract.LiveVaultFallbackContract",
