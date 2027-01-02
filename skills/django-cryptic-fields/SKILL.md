@@ -120,22 +120,30 @@ the default branch matches it.
 
 ## Change a field or query
 
-- For the released text/char fields, use stable, distinct non-secret `policy`
+- For the released typed fields, use stable, distinct non-secret `policy`
   and `purpose` identities and an application-owned `DCF_FIELD_ENVELOPE_RESOLVER`
   returning matching `EnvelopeBackend` adapters. Never serialize key material
   or resolver instances in migrations; keep names unchanged across renames.
   See README § **Django text and character fields**.
 - Keep an explicit boundary: only supported per-value model saves and
-  `bulk_create` accept non-null text, nullable clear accepts `None`, and `isnull`
+  `bulk_create` accept non-null logical values, nullable clear accepts `None`, and `isnull`
   is the supported lookup. Do not use non-null `update`, `bulk_update`, raw
   fixtures, expressions, defaults, or ciphertext equality/order/indexes.
   Do not cast an existing plaintext column to an encrypted field via AlterField;
   add a new nullable encrypted column, backfill, and verify. A Django field
-  cannot prevent arbitrary SQL. Treat authenticated empty text
+  cannot prevent arbitrary SQL. Treat authenticated empty values
   and SQL NULL separately. Django async ORM uses synchronous field hooks; don't
   promise native async I/O or automatic batches. Verify real PostgreSQL and
   provider evidence before deployment; `dumpdata` is not a ciphertext backup,
   and fixture restore can clear omitted nullable encrypted fields.
+- For numeric fields, pass exact logical types: bounded signed ints (not bool),
+  finite float or exact finite Decimal with the declared precision and scale.
+  Never use float to migrate Decimal or silently quantize a value. Binary takes
+  bytes; email/URL retain valid exact strings. For JSON, reject duplicate keys,
+  coerced keys, nonfinite values, non-JSON objects and over-limit containers;
+  only nested `None` represents JSON null. Top-level `None` means SQL NULL
+  on a nullable field. Check the versioned codec before any type/limit change;
+  an SQL type cast is not an authenticated codec migration.
 - Choose a field that preserves the model's Python type and its null, blank,
   validation, and precision semantics. Verify schema and migration behavior
   against existing data; do not assume an encrypted column can use the

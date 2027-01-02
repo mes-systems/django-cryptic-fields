@@ -34,7 +34,19 @@ from .rsa import (
 from .xchacha import XChaCha20Poly1305Backend
 
 if TYPE_CHECKING:
-    from .fields import EncryptedCharField, EncryptedTextField
+    from .fields import (
+        EncryptedBigIntegerField,
+        EncryptedBinaryField,
+        EncryptedCharField,
+        EncryptedDecimalField,
+        EncryptedEmailField,
+        EncryptedFloatField,
+        EncryptedIntegerField,
+        EncryptedJSONField,
+        EncryptedSmallIntegerField,
+        EncryptedTextField,
+        EncryptedURLField,
+    )
 
 __all__ = [
     "AESGCMBackend",
@@ -48,8 +60,17 @@ __all__ = [
     "ConfigurationError",
     "CrypticFieldsError",
     "CryptoBackend",
+    "EncryptedBigIntegerField",
+    "EncryptedBinaryField",
     "EncryptedCharField",
+    "EncryptedDecimalField",
+    "EncryptedEmailField",
+    "EncryptedFloatField",
+    "EncryptedIntegerField",
+    "EncryptedJSONField",
+    "EncryptedSmallIntegerField",
     "EncryptedTextField",
+    "EncryptedURLField",
     "EnvelopeBackend",
     "EnvelopeLimits",
     "EnvelopeSuite",
@@ -70,7 +91,7 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    if name in ("EncryptedCharField", "EncryptedTextField"):
+    if name.startswith("Encrypted") and name in __all__:
         from . import fields
 
         return getattr(fields, name)
