@@ -163,6 +163,24 @@ def fits_item(
     return _item_body_size(length, index, operation, key_version) <= byte_limit
 
 
+def fits_group(
+    lengths: tuple[int, ...],
+    item_limit: int,
+    byte_limit: int,
+    operation: _Operation,
+    key_version: int | None,
+) -> bool:
+    """Can these validated item lengths share one request without building its body?"""
+    if len(lengths) > item_limit:
+        return False
+    wrapper = len(START) + len(END)
+    size = wrapper + sum(
+        _item_body_size(length, index, operation, key_version) - wrapper + bool(index)
+        for index, length in enumerate(lengths)
+    )
+    return size <= byte_limit
+
+
 def response_limit_for_body_size(length: int) -> int:
     # A legitimate encrypt reply adds key version, nonce/tag overhead and
     # key/reference framing. Allow a generous but bounded response expansion.

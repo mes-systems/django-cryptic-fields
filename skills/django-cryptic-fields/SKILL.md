@@ -140,7 +140,14 @@ the default branch matches it.
   `ENGINE="django_cryptic_fields.db.backends.postgresql"` for ordinary ORM
   batches. Keep managers and migrations unchanged. Unknown conversion
   pipelines remain scalar, as do reads on the stock backend; native sync
-  batch capability determines the benefit. Keep the resolver
+  batch capability determines the benefit. Direct read columns can batch
+  across fields in one row/fetch; multi-row `bulk_create` can batch across
+  fields in one INSERT window. Reuse the same trusted native backend instance
+  and exact route with equal effective batch limits to coalesce; whole groups
+  are joined only when their bounds and a native Vault wire request permit.
+  Mixed-route reads or an over-budget scalar-valid cell preserve that field's
+  existing groups. Policy, purpose, field codec and blind-index checks remain
+  per value. Single-row writes stay scalar. Keep the resolver
   stable per field for a bounded group; batching does not enable expressions,
   non-null bulk updates, or raw writes. Configure `bulk_create(batch_size=...)`
   separately to bound Django's statement buffering. Do not retry failed native

@@ -28,10 +28,17 @@ from ..._field_batches import (
     _BUILTIN_FIELDS,
     _MAX_BYTES,
     _MAX_ITEMS,
+    _Target,
     _Value,
+    batchable,
+    decrypt_across_fields,
     decrypt_field,
+    encrypt_across_groups,
     encrypt_field,
+    insert_groups,
+    insert_target,
     prepare_insert_value,
+    shared_targets,
 )
 
 __all__ = [
@@ -181,7 +188,7 @@ class SQLCompiler(PostgreSQLCompiler):
         limit: int,
     ) -> Iterator[list[Any]]:
         for chunk in _read_chunks(rows, columns, limit):
-            if len(chunk) == 1:
+            if len(chunk) == 1 and len(columns) == 1:
                 yield from super().apply_converters(chunk, all_converters)
                 continue
             by_field: dict[int, tuple[_EncryptedField[Any], list[tuple[tuple[int, int], Any]]]] = {}
@@ -191,9 +198,20 @@ class SQLCompiler(PostgreSQLCompiler):
                     if value is not None:
                         _, entries = by_field.setdefault(id(field), (field, []))
                         entries.append(((row, column), value))
-            for field, entries in by_field.values():
-                for (row, column), value in decrypt_field(field, entries):
+            if len(chunk) == 1 and (
+                len(by_field) < 2
+                or sum(_storage_size(chunk[0][column]) for column in columns) > _MAX_BYTES
+            ):
+                yield from super().apply_converters(chunk, all_converters)
+                continue
+            _require_storage(self.connection)
+            if len(by_field) > 1:
+                for (row, column), value in decrypt_across_fields(by_field.values()):
                     chunk[row][column] = value
+            else:
+                for field, entries in by_field.values():
+                    for (row, column), value in decrypt_field(field, entries):
+                        chunk[row][column] = value
             # Finish the DCF chunk before publishing any rows. Leave ordinary
             # stock conversions lazy and row-wise under Django.
             yield from super().apply_converters(chunk, ordinary) if ordinary else chunk
@@ -202,6 +220,7 @@ class SQLCompiler(PostgreSQLCompiler):
 @dataclass(slots=True, repr=False, eq=False)
 class _WriteBinding:
     envelope: EnvelopeBackend
+    target: _Target
     count: int = 0
 
 
@@ -246,11 +265,12 @@ class SQLInsertCompiler(PostgreSQLInsertCompiler):
                 or binding.envelope._purpose != field.purpose
             ):
                 envelope = _resolve_envelope(field.policy, field.purpose)
-                if not envelope._has_native_sync_batch(encrypt=True):
+                target = insert_target(envelope)
+                if target is None:
                     # Restore the normal preparation boundary for a scalar
                     # route. Don't retain a binding or encode a deferred value.
                     return field._encrypt_storage(plaintext, envelope, value.blind_keyring)
-                binding = bindings[id(field)] = _WriteBinding(envelope)
+                binding = bindings[id(field)] = _WriteBinding(envelope, target)
             binding.count += 1
             binding.envelope._check_policy()
             # Serialize now, not after later pre_save hooks may have changed a
@@ -266,6 +286,8 @@ class SQLInsertCompiler(PostgreSQLInsertCompiler):
         # The private marker must disappear before PostgreSQL sees UNNEST or
         # VALUES parameters. Leave all statement assembly and conflicts upstream.
         prepared = [list(row) for row in value_rows]
+        if len(self._dcf_bindings) > 1:
+            self._coalesce_writes(fields, prepared)
         for column, field in enumerate(fields):
             deferred = self._deferred_column(prepared, column, field)
             for binding, group in groupby(deferred, key=lambda entry: entry[1].binding):
@@ -273,6 +295,40 @@ class SQLInsertCompiler(PostgreSQLInsertCompiler):
                 for row, result in encrypt_field(values, binding.envelope):
                     prepared[row][column] = result
         return super().assemble_as_sql(fields, prepared)
+
+    def _coalesce_writes(self, fields: list[Any], rows: list[list[Any]]) -> None:
+        columns = [index for index, field in enumerate(fields) if type(field) in _BUILTIN_FIELDS]
+        shared = shared_targets(
+            {
+                entry.binding.target
+                for _, entry in self._deferred_column(rows, column, fields[column])
+                if batchable(entry.value, entry.binding.target, encrypt=True)
+            }
+            for column in columns
+        )
+        if not shared:
+            return
+
+        # Walk the *existing* per-field, per-binding grouping across the full
+        # statement. Sparse NULLs and the other fields' binding boundaries
+        # must not fragment a field's previous legal batch. The coalescer
+        # retains at most one bounded pending window, not a row-index window.
+        groups = (
+            planned
+            for column in columns
+            for binding, group in groupby(
+                self._deferred_column(rows, column, fields[column]),
+                key=lambda entry: entry[1].binding,
+            )
+            if binding.target in shared
+            for planned in insert_groups(
+                fields[column],
+                binding.envelope,
+                (((row, column), entry.value) for row, entry in group),
+            )
+        )
+        for (row, column), token in encrypt_across_groups(groups):
+            rows[row][column] = token
 
     @staticmethod
     def _deferred_column(
