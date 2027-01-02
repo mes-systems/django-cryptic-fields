@@ -11,7 +11,7 @@ backends. Local encryption needs no Vault service. Authenticated envelopes add
 logical key routing; PostgreSQL integrations offer opt-in ORM batching and
 operator-controlled data migration.
 
-This is an early, unpublished package (`0.1.0.dev0`). Install and read the
+This is an early release candidate (`0.1.0rc1`). Install and read the
 source at the exact commit or release tag you use. DCF does not provision keys,
 migrate application-specific legacy ciphertext, or automatically retire keys.
 
