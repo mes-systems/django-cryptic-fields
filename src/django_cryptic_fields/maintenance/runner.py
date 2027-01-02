@@ -290,9 +290,8 @@ def status(using: str, job_id: UUID) -> JobReport:
     return _report(_job(using, job_id))
 
 
-def _locked_lease(using: str) -> MigrationLease:
-    # All mutations lock the DB-local fence before the job, and then, if
-    # needed, a single data row. Bound application-lock waits per statement.
+def _bound_lock_timeout(using: str) -> None:
+    # Bound application-lock waits per statement, preserving stricter limits.
     with connections[using].cursor() as cursor:
         cursor.execute(
             "SELECT pg_catalog.set_config('lock_timeout', "
@@ -300,6 +299,12 @@ def _locked_lease(using: str) -> MigrationLease:
             "ELSE LEAST(setting::integer, 5000) END)::text, true) "
             "FROM pg_catalog.pg_settings WHERE name = 'lock_timeout'"
         )
+
+
+def _locked_lease(using: str) -> MigrationLease:
+    # All mutations lock the DB-local fence before the job, and then, if
+    # needed, a single data row.
+    _bound_lock_timeout(using)
     try:
         return MigrationLease.objects.using(using).select_for_update().get(pk=1)
     except ObjectDoesNotExist:
@@ -501,15 +506,26 @@ def _claim(using: str, job_id: UUID) -> tuple[_Claim | None, JobReport]:
         return claim, _report(job)
 
 
-def _verify_claim(lease: MigrationLease, job: MigrationJob, claim: _Claim, now: datetime) -> None:
+def _verify_claim_values(
+    claim: _Claim,
+    now: datetime,
+    job_id: UUID | None,
+    token: UUID | None,
+    expires_at: datetime | None,
+    state: str,
+) -> None:
     if (
-        lease.job_id != claim.job_id
-        or lease.token != claim.token
-        or lease.expires_at is None
-        or lease.expires_at <= now
-        or job.state != JobState.RUNNING
+        job_id != claim.job_id
+        or token != claim.token
+        or expires_at is None
+        or expires_at <= now
+        or state != JobState.RUNNING
     ):
         raise _LeaseLost
+
+
+def _verify_claim(lease: MigrationLease, job: MigrationJob, claim: _Claim, now: datetime) -> None:
+    _verify_claim_values(claim, now, lease.job_id, lease.token, lease.expires_at, job.state)
 
 
 def _lock_claim(using: str, claim: _Claim) -> tuple[MigrationLease, MigrationJob, datetime]:
@@ -619,9 +635,82 @@ def _batch(spec: RowMigration, cursor: str | None, field: models.Field, limit: i
     return list(query.values_list("pk", flat=True)[:limit])
 
 
-def _check_checkpoint(spec: RowMigration, job: MigrationJob, cursor: str | None) -> None:
-    if job.cursor != cursor or any(getattr(job, key) != v for key, v in _identity(spec).items()):
+def _check_checkpoint_values(
+    spec: RowMigration,
+    expected_cursor: str | None,
+    actual_cursor: str | None,
+    read_identity: Callable[[str], object],
+) -> None:
+    if actual_cursor != expected_cursor or any(
+        read_identity(key) != value for key, value in _identity(spec).items()
+    ):
         raise MigrationRunnerError("Migration scope or checkpoint changed during the scan.")
+
+
+def _check_checkpoint(spec: RowMigration, job: MigrationJob, cursor: str | None) -> None:
+    _check_checkpoint_values(spec, cursor, job.cursor, lambda key: getattr(job, key))
+
+
+def _locked_dispatch_checkpoint(using: str, claim: _Claim) -> tuple[dict[str, str], str | None]:
+    # The read-only dispatch gate needs neither mutable ORM ledger objects
+    # nor a clock round trip. MATERIALIZED fences both locking subqueries.
+    # The job LockRows must consume a lease row first (EXISTS), and the
+    # outer projection samples the volatile clock only after both locks.
+    # Keep timeout setup separate so it is in effect before either lock.
+    connection = connections[using]
+    quote = connection.ops.quote_name
+    lease_table = quote(cast(Any, MigrationLease)._meta.db_table)
+    job_table = quote(cast(Any, MigrationJob)._meta.db_table)
+    _bound_lock_timeout(using)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f"""
+            WITH lease AS MATERIALIZED (
+                SELECT job_id, token, expires_at
+                FROM {lease_table} WHERE id = 1 FOR UPDATE
+            ), job AS MATERIALIZED (
+                SELECT id, state, cursor, database_alias, model_label,
+                       field_name, source_route, target_route
+                FROM {job_table}
+                WHERE id = %s AND database_alias = %s
+                  AND EXISTS (SELECT 1 FROM lease)
+                FOR UPDATE
+            )
+            SELECT lease.job_id, lease.token, lease.expires_at,
+                   job.id, job.state, job.cursor, job.database_alias,
+                   job.model_label, job.field_name, job.source_route,
+                   job.target_route, pg_catalog.clock_timestamp()
+            FROM lease LEFT JOIN job ON TRUE
+            """,
+            [_job_id(claim.job_id), using],
+        )
+        row = cursor.fetchone()
+    if row is None:
+        raise MigrationRunnerError("Initialize the DCF maintenance app on this database.")
+    (
+        job_id,
+        token,
+        expires_at,
+        selected_job,
+        state,
+        checkpoint,
+        alias,
+        model_label,
+        field_name,
+        source,
+        target,
+        now,
+    ) = row
+    if selected_job is None:
+        raise MigrationRunnerError("Migration job not found on the selected database.")
+    _verify_claim_values(claim, now, job_id, token, expires_at, state)
+    return {
+        "database_alias": alias,
+        "model_label": model_label,
+        "field_name": field_name,
+        "source_route": source,
+        "target_route": target,
+    }, checkpoint
 
 
 def _gate_dispatch(
@@ -641,9 +730,9 @@ def _gate_dispatch(
     using = scope.spec.using
     _db(using)
     with transaction.atomic(using=using, durable=True):
-        _, job, _ = _lock_claim(using, claim)
+        identity, checkpoint = _locked_dispatch_checkpoint(using, claim)
         scope.check()
-        _check_checkpoint(scope.spec, job, cursor)
+        _check_checkpoint_values(scope.spec, cursor, checkpoint, identity.__getitem__)
     # The resolver and lock wait are outside the provider operation. Never
     # start it after a known scope/settings change, lost claim or deadline.
     scope.check()

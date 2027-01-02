@@ -19,6 +19,7 @@ from datetime import timedelta
 from io import StringIO
 from itertools import pairwise
 from pathlib import Path
+from time import monotonic
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -26,7 +27,7 @@ import django
 from django.apps import AppConfig
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import connections, models, transaction
+from django.db import DatabaseError, connections, models, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.db.models.signals import post_save, pre_save
 from django.test import override_settings
@@ -205,6 +206,230 @@ class _RunnerContract(unittest.TestCase):
                 **_LIMITS,
             )
         return json.loads(output.getvalue())
+
+    def _dispatch_gate(self):
+        runner, _, _ = _types()
+        job_id = self._create_job()
+        claim, _ = runner._claim("default", job_id)
+        self.assertIsNotNone(claim)
+        spec = runner.make_spec(
+            using="default",
+            model_label=self.entry._meta.label,
+            field_name="secret",
+            source="aes_256_gcm:fixture:1",
+            target="aes_256_gcm:fixture:2",
+        )
+
+        def gate():
+            # Scope includes a connection object; bind it on the calling
+            # thread rather than carrying a different thread's connection.
+            scope = runner._BoundScope.read(spec)
+            envelope = runner._validate_spec(spec, scope=scope)
+            return runner._gate_dispatch(
+                scope, claim, None, monotonic() + 15, envelope, resolve=True
+            )
+
+        return job_id, gate
+
+    def test_dispatch_gate_two_statements_and_checkpoint_validation(self):
+        runner, jobs, _ = _types()
+        job_id, gate = self._dispatch_gate()
+        statements = []
+
+        def observe(execute, sql, params, many, context):
+            statements.append(sql)
+            return execute(sql, params, many, context)
+
+        with connections["default"].execute_wrapper(observe):
+            self.assertTrue(gate())
+        self.assertEqual(len(statements), 2)
+        jobs.objects.filter(pk=job_id).update(cursor="different checkpoint")
+        with self.assertRaisesRegex(runner.MigrationRunnerError, "scope or checkpoint changed"):
+            gate()
+        jobs.objects.filter(pk=job_id).update(cursor=None, target_route="aes_256_gcm:fixture:3")
+        with self.assertRaisesRegex(runner.MigrationRunnerError, "scope or checkpoint changed"):
+            gate()
+
+    def test_dispatch_gate_distinguishes_missing_job_and_lease(self):
+        runner, jobs, leases = _types()
+        job_id, gate = self._dispatch_gate()
+        jobs.objects.filter(pk=job_id).update(database_alias="writer")
+        with self.assertRaisesRegex(runner.MigrationRunnerError, "job not found"):
+            gate()
+        jobs.objects.filter(pk=job_id).delete()
+        with self.assertRaisesRegex(runner.MigrationRunnerError, "job not found"):
+            gate()
+        leases.objects.filter(pk=1).delete()
+        try:
+            with self.assertRaisesRegex(runner.MigrationRunnerError, "Initialize"):
+                gate()
+        finally:
+            leases.objects.create(pk=1)
+
+    def _dispatch_gate_while_blocked(self, gate, locked_row, on_wait):
+        # Wait for the real server's lock graph, not an assumed sleep or a
+        # mock of either clock. The worker uses its own database connection.
+        connected = threading.Event()
+        worker_pid = []
+
+        def worker():
+            try:
+                with connections["default"].cursor() as cur:
+                    cur.execute("SELECT pg_backend_pid()")
+                    worker_pid.append(cur.fetchone()[0])
+                connected.set()
+                return gate()
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic(using="default"):
+                locked_row.select_for_update().get()
+                future = pool.submit(worker)
+                self.assertTrue(connected.wait(5))
+                with connections["default"].cursor() as cur:
+                    cur.execute("SELECT pg_backend_pid()")
+                    owner_pid = cur.fetchone()[0]
+                    polling_deadline = monotonic() + 3
+                    while True:
+                        cur.execute("SELECT pg_blocking_pids(%s)", worker_pid)
+                        if owner_pid in cur.fetchone()[0]:
+                            break
+                        if future.done():
+                            self.fail(
+                                f"gate completed before waiting: {type(future.exception()).__name__}"
+                            )
+                        self.assertLess(monotonic(), polling_deadline, "gate never waited")
+                        threading.Event().wait(0.01)
+                on_wait()
+            return future.result(timeout=8)
+
+    def _assert_dispatch_gate_expiry_after_lock_wait(self, *, lock_lease):
+        runner, jobs, leases = _types()
+        job_id, gate = self._dispatch_gate()
+        # Real lease expiry occurs while the other transaction holds a
+        # target lock. The old timestamp must never admit dispatch.
+        expires = runner._db_now("default") + timedelta(seconds=2)
+        leases.objects.filter(pk=1).update(expires_at=expires)
+        held = leases.objects.filter(pk=1) if lock_lease else jobs.objects.filter(pk=job_id)
+
+        def on_wait():
+            self.assertLess(runner._db_now("default"), expires)
+            if lock_lease:
+                # The waiting gate cannot lock the job before the lease.
+                with transaction.atomic(using="writer"):
+                    jobs.objects.using("writer").select_for_update(nowait=True).get(pk=job_id)
+            else:
+                # A gate blocked on the job must already hold the lease.
+                with (
+                    self.assertRaises(DatabaseError),
+                    transaction.atomic(using="writer"),
+                ):
+                    leases.objects.using("writer").select_for_update(nowait=True).get(pk=1)
+            wait_deadline = monotonic() + 3
+            while runner._db_now("default") <= expires:
+                self.assertLess(monotonic(), wait_deadline)
+                threading.Event().wait(0.01)
+
+        with self.assertRaises(runner._LeaseLost):
+            self._dispatch_gate_while_blocked(gate, held, on_wait)
+
+    def test_dispatch_gate_clock_after_lease_lock_wait(self):
+        self._assert_dispatch_gate_expiry_after_lock_wait(lock_lease=True)
+
+    def test_dispatch_gate_clock_after_job_lock_wait(self):
+        self._assert_dispatch_gate_expiry_after_lock_wait(lock_lease=False)
+
+    def _assert_dispatch_gate_fresh_job_after_lock_wait(self, lock_lease, error, **changes):
+        _, jobs, leases = _types()
+        job_id, gate = self._dispatch_gate()
+        held = leases.objects.filter(pk=1) if lock_lease else jobs.objects.filter(pk=job_id)
+
+        def change_job():
+            # The operator locks the job after the held lease (or already
+            # holds the job). The gate's statement snapshot predates this
+            # committed update; locking must see the current row.
+            jobs.objects.select_for_update().get(pk=job_id)
+            jobs.objects.filter(pk=job_id).update(**changes)
+
+        with self.assertRaises(error):
+            self._dispatch_gate_while_blocked(gate, held, change_job)
+
+    def test_dispatch_gate_sees_job_pause_committed_while_waiting_for_lease(self):
+        runner, _, _ = _types()
+        self._assert_dispatch_gate_fresh_job_after_lock_wait(
+            True, runner._LeaseLost, state="paused"
+        )
+
+    def test_dispatch_gate_sees_job_checkpoint_committed_while_waiting_for_lease(self):
+        runner, _, _ = _types()
+        self._assert_dispatch_gate_fresh_job_after_lock_wait(
+            True, runner.MigrationRunnerError, cursor="new checkpoint"
+        )
+
+    def test_dispatch_gate_sees_job_scope_committed_while_waiting_for_job(self):
+        runner, _, _ = _types()
+        self._assert_dispatch_gate_fresh_job_after_lock_wait(
+            False, runner.MigrationRunnerError, target_route="aes_256_gcm:fixture:3"
+        )
+
+    def test_dispatch_gate_preserves_stricter_lock_timeout_and_releases_fence(self):
+        _, jobs, _ = _types()
+        job_id, gate = self._dispatch_gate()
+
+        def worker():
+            connection = connections["default"]
+            try:
+                with connection.cursor() as cur:
+                    cur.execute("SET lock_timeout = '200ms'")
+                with self.assertRaises(DatabaseError) as error:
+                    gate()
+                cause = error.exception.__cause__
+                self.assertEqual(
+                    getattr(cause, "sqlstate", getattr(cause, "pgcode", None)), "55P03"
+                )
+                with connection.cursor() as cur:
+                    cur.execute("SHOW lock_timeout")
+                    self.assertEqual(cur.fetchone()[0], "200ms")
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=1) as pool, transaction.atomic(using="default"):
+            jobs.objects.select_for_update().get(pk=job_id)
+            # Must fail while the lock is held, not after we release it.
+            pool.submit(worker).result(timeout=3)
+        # A failed job-lock attempt must release the gate's earlier lease lock.
+        self.assertTrue(gate())
+
+    def test_scalar_command_pause_between_phases_requires_fresh_gate(self):
+        runner, jobs, _ = _types()
+        _create_source(self.entry, pk="fixture-a", secret="synthetic")
+        original = _raw(self.entry, "fixture-a")
+        job_id = self._create_job()
+        decrypt = AESGCMBackend.decrypt
+        reads = []
+
+        def decode(backend, value):
+            payload = decrypt(backend, value)
+            reads.append(1)
+            self.assertEqual(runner.pause("default", job_id).state, "paused")
+            return payload
+
+        def no_encrypt(*args):
+            self.fail("Encryption started after a committed pause.")
+
+        with (
+            patch.object(AESGCMBackend, "decrypt", decode),
+            patch.object(AESGCMBackend, "encrypt", no_encrypt),
+        ):
+            report = _command(job_id=job_id, **_LIMITS)[0]
+        self.assertEqual(reads, [1])
+        self.assertEqual((report["state"], report["scanned"]), ("paused", 0))
+        self.assertIsNone(jobs.objects.get(pk=job_id).cursor)
+        self.assertEqual(_raw(self.entry, "fixture-a"), original)
+        resumed = _command(job_id=job_id, resume=True, **_LIMITS)[0]
+        self.assertEqual((resumed["state"], resumed["migrated"]), ("scan_finished", 1))
+        self.assertEqual(self.entry.objects.get(pk="fixture-a").secret, "synthetic")
 
     def test_command_migrates_string_keys_in_batches_and_is_idempotent(self):
         _, job, _ = _types()
