@@ -72,13 +72,16 @@ def check_consumer(ty: str) -> None:
         for item in diagnostics
     ]
     expected = [
-        ("invalid-argument-type", Path("invalid.py").resolve(), line) for line in (5, 9, 13)
+        ("invalid-argument-type", Path("invalid.py").resolve(), line)
+        for line in (11, 15, 19, 23, 27)
     ]
     if actual != expected:
         raise SystemExit(
-            f"Expected invalid-argument-type only at invalid.py:5,9,13; got: {result.stdout}"
+            f"Expected invalid-argument-type only at invalid.py:11,15,19,23,27; got: {result.stdout}"
         )
-    print("External wheel type contract passed; ty rejected text and public-only registry entries.")
+    print(
+        "External wheel type contract passed; ty rejected invalid bytes, roles and field arguments."
+    )
 
 
 if __name__ == "__main__":

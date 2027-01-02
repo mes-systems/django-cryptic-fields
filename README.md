@@ -11,8 +11,9 @@ Choose a named backend for synchronous or asynchronous byte operations:
 local Fernet or AES-256-GCM, local XChaCha20-Poly1305 (the `xchacha` extra),
 local classical RSA or ML-KEM-1024 HPKE, or Vault Transit (the `vault` extra).
 An explicit envelope adapter adds an authenticated storage format and logical
-key routing. Django model fields, key management and migration tools are not
-included yet.
+key routing. The first Django field API provides encrypted text and character
+columns; blind indexes, other typed fields and operational migration tools are
+not included yet.
 
 ## Choosing an encryption backend (post-quantum guidance)
 
@@ -190,8 +191,11 @@ for new deployments. The metadata and CI bound the *target* combinations:
 Django 5.2 (Python 3.10–3.14, requiring 5.2.8+ on 3.14), Django 6.0
 (3.12–3.14), and Django 6.1 (3.12–3.15, requiring 6.1.3+ on 3.15).
 Python 3.10 is a legacy compatibility check, not an upstream security
-maintenance promise. These checks cover installation and this bytes API,
-not Django ORM, database, all Vault versions, or production compatibility. See
+maintenance promise. These checks cover installation, the bytes API and
+text-field ORM behavior.
+A separate installed-wheel PostgreSQL integration gate exercises real database
+connections. They do not establish support for all databases, Vault versions,
+or production configuration. See
 [Django's Python compatibility](https://docs.djangoproject.com/en/dev/faq/install/#what-python-version-can-i-use-with-django).
 
 ## Bytes API
@@ -504,8 +508,8 @@ level; even a retryable transport error does not prove a request was not process
 Keep application batches small enough to hold their inputs and outputs in memory.
 
 Use these calls explicitly in jobs that already have a group of byte values.
-They do not group ORM operations automatically, change hooks such as
-`from_db_value`, or provide model fields or a migration command.
+They do not group ORM operations automatically or provide a migration command.
+The model fields below use per-value synchronous ORM hooks.
 
 ## DCF v1 envelopes
 
@@ -627,6 +631,121 @@ contract, notably Vault permission and availability errors. For batches,
 use the existing `BatchOperationError` reason and original item indices.
 A failed or cancelled batch may have performed backend work and must not
 be automatically replayed.
+
+## Django text and character fields
+
+`EncryptedTextField` and `EncryptedCharField` store authenticated DCF envelopes
+in a binary column (PostgreSQL `bytea`, SQLite `BLOB`) and expose strings in
+Python. Use PostgreSQL for the first supported production database path; the
+SQLite tests exercise the local ORM contract, not production-scale recovery or
+other database engines. Each field has an explicit, stable, non-secret policy
+and purpose. The typed payload is the fixed `b"DCF-field:text\x01"` codec/version
+marker followed by strict UTF-8, inside the authenticated envelope. The outer
+envelope's suite and key ID/version retain
+their existing meanings. No RST-specific legacy prefix or plaintext detection
+is built into these fields.
+
+Configure one application-owned resolver in Django settings to return the exact
+`EnvelopeBackend` matching the requested `(policy, purpose)`; keep adapters
+and key material in managed application configuration, outside migrations.
+For example, where `app_envelopes` is a trusted application-owned mapping of
+stable identities to preconfigured, persistent-key envelope adapters (see
+[DCF v1 envelopes](#dcf-v1-envelopes)):
+
+```python
+# settings.py — app_envelopes is populated by the application's secret setup.
+from django_cryptic_fields import EnvelopeBackend
+
+
+def resolve_field_envelope(policy: str, purpose: str) -> EnvelopeBackend:
+    return app_envelopes[(policy, purpose)]
+
+
+DCF_FIELD_ENVELOPE_RESOLVER = resolve_field_envelope
+```
+
+```python
+# models.py
+from django.db import models
+
+from django_cryptic_fields import EncryptedCharField, EncryptedTextField
+
+
+class Note(models.Model):
+    subject = EncryptedCharField(policy="notes", purpose="note.subject", max_length=80)
+    body = EncryptedTextField(policy="notes", purpose="note.body", null=True, blank=True)
+```
+
+Give distinct logical fields distinct `(policy, purpose)` identities; keep
+these unchanged during field/model renames. System checks conservatively
+reject distinct field definitions sharing that identity, including models
+whose table/column names coincide (they could be routed to separate databases). A matching envelope does not
+prevent replay or swapping two records of the same field/context. Enforce
+application authorization and use dedicated key material, storage protection and
+backups. `EncryptedCharField` requires a positive `max_length`; text fields accept an
+optional one. It bounds logical Unicode code points on writes and reads, not
+encrypted bytes. Inventory existing values before lowering it. UTF-8 and
+envelope size limits independently constrain the stored value. Every non-null
+string, including empty or ciphertext-looking strings, is encrypted.
+`None` is SQL NULL only when the field is nullable; it is not an alias for an
+empty string, tampered ciphertext, or a backend failure. Standard nullable
+Django form fields may normalize blank form input to `None`; direct ORM writes
+retain the distinction. The default field forms preserve whitespace and redact
+rejected input from the standard validators' `value` error metadata. Custom
+form classes, validators, messages, templates and application diagnostics are
+responsible for protecting plaintext; never log bound secret form data.
+
+### ORM boundaries
+
+- Use ordinary model `save()`/`create()`, `save(update_fields=...)`, and
+  `bulk_create` for non-null writes. The model remains plaintext in memory;
+  equal writes are separately encrypted. `update_fields` that excludes a field
+  must not encrypt that value. A failed SQL transaction may still have done
+  earlier cryptographic work.
+- `QuerySet.update` and `bulk_update` cannot write non-null encrypted values or
+  expressions. Explicit nullable clear (`update(body=None)`) is permitted.
+  Ordinary reads, `values`/`values_list`, refreshing and deferred field loads
+  decode strings. Django async ORM executes synchronous field hooks in worker
+  threads; do not directly load a deferred value from the event loop or assume
+  native async Vault requests inside field hooks.
+- Only `isnull` is supported as a lookup. Do not query encrypted ciphertext by
+  equality, transformations, ordering, distinct, aggregation, arbitrary SQL
+  expressions or raw SQL. A Django field cannot globally prevent unsupported
+  SQL operations on an encrypted column. Do not create indexes or uniqueness
+  constraints over randomized ciphertext; blind indexes will be a separate API.
+- No plaintext defaults, database defaults or secret choices in model schemas
+  or migration serialization. To add an encrypted field to a populated table,
+  add it nullable, backfill explicitly with the supported per-row API and verify
+  recoverability. The normal Django `AlterField(null=False)` path prepares an
+  implicit NULL even without a default, which this field deliberately rejects.
+  On PostgreSQL, a reviewed migration can use `SeparateDatabaseAndState` with
+  an explicit `ALTER TABLE ... ALTER COLUMN ... SET NOT NULL` after verifying
+  no NULL rows remain, plus a matching Django state operation. This is a schema
+  change only; do not write raw plaintext. Ordinary non-null table creation is
+  supported. Do not convert an existing populated plaintext TextField/CharField
+  in place with `AlterField`: the schema editor can cast or copy the raw
+  column without field write hooks. Use a separate nullable encrypted column
+  and an explicit, reviewed per-row migration. Never add keys, resolver
+  instances or raw secret data to migrations. A model save that falls back from
+  UPDATE to INSERT may encrypt twice; `update_or_create` can encrypt while a
+  database lock is held, even when updating another column. Do not use it as a
+  bulk rewrap/migration mechanism.
+- Encrypted fields are excluded from standard Django fixture serialization,
+  but `dumpdata` may still materialize and decrypt them. It is not a raw backup
+  or a promise of zero provider calls. Do not restore these models with
+  `loaddata` or a serialize/deserialize round-trip: an omitted nullable field
+  may overwrite an existing encrypted value with SQL NULL; omitted required
+  fields may fail. Non-null raw fixture writes are rejected. Use verified
+  database ciphertext backups and separate recovery material instead.
+
+The installed-wheel PostgreSQL gate uses the local AES envelope and real ORM
+I/O. The existing live Vault TLS job also exercises field writes and reads on
+a disposable SQLite database with strict PQC policy, an approved AES-256
+Transit key and a rejected AES-128 Transit key (no encryption or DB write
+on refusal). This does not establish a combined PostgreSQL/Vault deployment
+proof, historical Vault version availability, or all provider profiles; verify
+the intended configuration before use. No automatic legacy adoption,
+re-encryption, or key retirement is performed by field hooks.
 
 ## Vault Transit (optional)
 
@@ -812,7 +931,7 @@ own token. On SecretID rotation, replace the profile and close the old pool;
 do not log or serialize profiles or credentials.
 
 **Not included:** automatic token renewal, active-node redirects, mTLS, derived
-keys, rewrap tools, or ORM adoption.
+keys, rewrap tools, or automatic ORM batching.
 
 The Vault integration workflow runs installed-wheel single and batch Transit
 checks and AppRole checks on a disposable TLS loopback server. Local unittest discovery still skips this

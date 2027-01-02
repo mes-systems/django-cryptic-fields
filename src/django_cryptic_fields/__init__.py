@@ -1,4 +1,6 @@
-"""Public bytes API for django-cryptic-fields."""
+"""Public API for django-cryptic-fields."""
+
+from typing import TYPE_CHECKING
 
 from ._envelope import EnvelopeBackend, EnvelopeLimits
 from ._envelope_codec import EnvelopeSuite, RouteIdentity
@@ -31,6 +33,9 @@ from .rsa import (
 )
 from .xchacha import XChaCha20Poly1305Backend
 
+if TYPE_CHECKING:
+    from .fields import EncryptedCharField, EncryptedTextField
+
 __all__ = [
     "AESGCMBackend",
     "AsyncBatchCryptoBackend",
@@ -43,6 +48,8 @@ __all__ = [
     "ConfigurationError",
     "CrypticFieldsError",
     "CryptoBackend",
+    "EncryptedCharField",
+    "EncryptedTextField",
     "EnvelopeBackend",
     "EnvelopeLimits",
     "EnvelopeSuite",
@@ -60,3 +67,11 @@ __all__ = [
     "RouteIdentity",
     "XChaCha20Poly1305Backend",
 ]
+
+
+def __getattr__(name: str):
+    if name in ("EncryptedCharField", "EncryptedTextField"):
+        from . import fields
+
+        return getattr(fields, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
