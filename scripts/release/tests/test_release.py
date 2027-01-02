@@ -387,30 +387,172 @@ class PreflightTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 preflight.validate_context({**CTX, key: value}, env)
 
-    def test_environment_security(self):
-        review = {
-            "type": "required_reviewers",
-            "prevent_self_review": True,
-            "reviewers": [{"id": 123}],
-        }
-        environment = {
-            "name": "pypi",
+    @staticmethod
+    def environment(name, *, prevent_self_review=True):
+        return {
+            "name": name,
+            "can_admins_bypass": False,
             "deployment_branch_policy": {
                 "protected_branches": False,
                 "custom_branch_policies": True,
             },
-            "protection_rules": [review],
+            "protection_rules": [
+                {
+                    "type": "required_reviewers",
+                    "prevent_self_review": prevent_self_review,
+                    "reviewers": [{"type": "User", "reviewer": {"id": 123}}],
+                }
+            ],
         }
+
+    def test_environment_security(self):
         rules = [{"type": "tag", "name": "v*"}]
-        preflight.validate_environment(environment, rules, "pypi")
-        for change in ([], [{"type": "branch", "name": "main"}], rules * 2):
-            with self.assertRaises(ValueError):
-                preflight.validate_environment(environment, change, "pypi")
-        for changed in ({**review, "prevent_self_review": False}, {**review, "reviewers": []}):
-            with self.assertRaises(ValueError):
-                preflight.validate_environment(
-                    {**environment, "protection_rules": [changed]}, rules, "pypi"
+        for name, allow_self_review in (
+            ("pypi", False),
+            ("release-build", False),
+            ("testpypi", True),
+            ("testpypi-build", True),
+        ):
+            with self.subTest(environment=name):
+                environment = self.environment(name)
+                review = environment["protection_rules"][0]
+
+                def validate(
+                    candidate=environment,
+                    tag_rules=rules,
+                    name=name,
+                    allow_self_review=allow_self_review,
+                ):
+                    preflight.validate_environment(
+                        candidate, tag_rules, name, allow_self_review=allow_self_review
+                    )
+
+                validate()
+                for change in ([], [{"type": "branch", "name": "main"}], rules * 2):
+                    with self.assertRaises(ValueError):
+                        validate(tag_rules=change)
+                for changed in (
+                    [],
+                    [review, review],
+                    [{**review, "reviewers": []}],
+                    [{**review, "reviewers": None}],
+                    [{**review, "reviewers": "reviewer"}],
+                    [{**review, "reviewers": [{}]}],
+                    [{**review, "reviewers": [{"type": "User", "reviewer": None}]}],
+                    [{**review, "reviewers": [{"type": "User", "reviewer": {"id": True}}]}],
+                    [{**review, "prevent_self_review": "false"}],
+                    [{**review, "prevent_self_review": 0}],
+                    [{**review, "prevent_self_review": 1}],
+                    [{**review, "prevent_self_review": None}],
+                    [{key: value for key, value in review.items() if key != "prevent_self_review"}],
+                ):
+                    with self.assertRaises(ValueError):
+                        validate({**environment, "protection_rules": changed})
+                for bypass in (True, None, "false", 0):
+                    with self.assertRaises(ValueError):
+                        validate({**environment, "can_admins_bypass": bypass})
+                with self.assertRaises(ValueError):
+                    validate(
+                        {
+                            key: value
+                            for key, value in environment.items()
+                            if key != "can_admins_bypass"
+                        }
+                    )
+                with self.assertRaises(ValueError):
+                    validate({**environment, "name": "other"})
+                with self.assertRaises(ValueError):
+                    validate(
+                        {
+                            **environment,
+                            "deployment_branch_policy": {
+                                "protected_branches": True,
+                                "custom_branch_policies": True,
+                            },
+                        }
+                    )
+                permit_self_review = self.environment(name, prevent_self_review=False)
+                if allow_self_review:
+                    validate(permit_self_review)
+                else:
+                    with self.assertRaises(ValueError):
+                        validate(permit_self_review)
+
+    def test_gate_selects_review_policy_by_target(self):
+        env = {
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "RELEASE_ENABLED": "true",
+            "TEST_RELEASE_ENABLED": "true",
+            "PUBLISH_INTENT": "true",
+            "GITHUB_WORKFLOW_SHA": CTX["source_sha"],
+            "GITHUB_WORKFLOW_REF": f"{artifacts.REPOSITORY}/{artifacts.WORKFLOW}@{CTX['source_ref']}",
+        }
+        green = {
+            "head_sha": CTX["source_sha"],
+            "head_branch": "main",
+            "event": "push",
+            "status": "completed",
+            "conclusion": "success",
+            "run_number": 1,
+        }
+        environments = {
+            name: self.environment(name, prevent_self_review=name in ("release-build", "pypi"))
+            for name in ("pypi", "release-build", "testpypi", "testpypi-build")
+        }
+        calls = []
+
+        def api(path, **params):
+            calls.append(path)
+            if path.startswith("actions/"):
+                return {"total_count": 1, "workflow_runs": [green]}
+            if path.endswith("/deployment-branch-policies"):
+                return {"total_count": 1, "branch_policies": [{"type": "tag", "name": "v*"}]}
+            return environments[path.rsplit("/", 1)[-1]]
+
+        with (
+            patch.object(preflight, "api", side_effect=api),
+            patch.object(preflight, "validate_current_source"),
+        ):
+            for target, names in (
+                ("testpypi", ("testpypi-build", "testpypi")),
+                ("pypi", ("release-build", "pypi")),
+            ):
+                ctx = {**CTX, "release_target": target}
+                calls.clear()
+                preflight.validate_gate(ctx, env)
+                self.assertEqual(
+                    [path for path in calls if path.startswith("environments/")],
+                    [
+                        path
+                        for name in names
+                        for path in (
+                            f"environments/{name}",
+                            f"environments/{name}/deployment-branch-policies",
+                        )
+                    ],
                 )
+                self.assertEqual(
+                    len([path for path in calls if path.startswith("actions/")]),
+                    len(artifacts.WORKFLOWS),
+                )
+                for name in names:
+                    original = environments[name]
+                    for changed in (
+                        {**original, "can_admins_bypass": True},
+                        {**original, "name": "testpypi" if target == "pypi" else "pypi"},
+                    ):
+                        environments[name] = changed
+                        with self.assertRaises(ValueError):
+                            preflight.validate_gate(ctx, env)
+                    environments[name] = self.environment(name, prevent_self_review=False)
+                    if target == "pypi":
+                        with self.assertRaises(ValueError):
+                            preflight.validate_gate(ctx, env)
+                    else:
+                        preflight.validate_gate(ctx, env)
+                        environments[name] = self.environment(name, prevent_self_review=True)
+                        preflight.validate_gate(ctx, env)
+                    environments[name] = original
 
     def test_testpypi_requires_its_own_enable_flag(self):
         env = {
@@ -468,20 +610,7 @@ class PreflightTests(unittest.TestCase):
                 return {"total_count": 2, "workflow_runs": [green, latest.copy()]}
             if path.endswith("/deployment-branch-policies"):
                 return {"total_count": 1, "branch_policies": [{"type": "tag", "name": "v*"}]}
-            return {
-                "name": path.rsplit("/", 1)[-1],
-                "deployment_branch_policy": {
-                    "protected_branches": False,
-                    "custom_branch_policies": True,
-                },
-                "protection_rules": [
-                    {
-                        "type": "required_reviewers",
-                        "prevent_self_review": True,
-                        "reviewers": [{"id": 123}],
-                    }
-                ],
-            }
+            return self.environment(path.rsplit("/", 1)[-1], prevent_self_review=False)
 
         with (
             patch.object(preflight, "api", side_effect=api),
