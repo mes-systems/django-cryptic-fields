@@ -43,6 +43,7 @@ from .row import (
     MigrationStorageError,
     RowMigration,
     RowOutcome,
+    _bound_lock_wait,
     _BoundScope,
     _commit_prepared,
     _DispatchDeferred,
@@ -290,21 +291,11 @@ def status(using: str, job_id: UUID) -> JobReport:
     return _report(_job(using, job_id))
 
 
-def _bound_lock_timeout(using: str) -> None:
-    # Bound application-lock waits per statement, preserving stricter limits.
-    with connections[using].cursor() as cursor:
-        cursor.execute(
-            "SELECT pg_catalog.set_config('lock_timeout', "
-            "(CASE WHEN setting::integer = 0 THEN 5000 "
-            "ELSE LEAST(setting::integer, 5000) END)::text, true) "
-            "FROM pg_catalog.pg_settings WHERE name = 'lock_timeout'"
-        )
-
-
-def _locked_lease(using: str) -> MigrationLease:
+def _locked_lease(using: str, *, timeout_bound: bool = False) -> MigrationLease:
     # All mutations lock the DB-local fence before the job, and then, if
     # needed, a single data row.
-    _bound_lock_timeout(using)
+    if not timeout_bound:
+        _bound_lock_wait(connections[using])
     try:
         return MigrationLease.objects.using(using).select_for_update().get(pk=1)
     except ObjectDoesNotExist:
@@ -528,8 +519,10 @@ def _verify_claim(lease: MigrationLease, job: MigrationJob, claim: _Claim, now: 
     _verify_claim_values(claim, now, lease.job_id, lease.token, lease.expires_at, job.state)
 
 
-def _lock_claim(using: str, claim: _Claim) -> tuple[MigrationLease, MigrationJob, datetime]:
-    lease = _locked_lease(using)
+def _lock_claim(
+    using: str, claim: _Claim, *, timeout_bound: bool = False
+) -> tuple[MigrationLease, MigrationJob, datetime]:
+    lease = _locked_lease(using, timeout_bound=timeout_bound)
     job = _job(using, claim.job_id, lock=True)
     now = _db_now(using)
     _verify_claim(lease, job, claim, now)
@@ -661,7 +654,7 @@ def _locked_dispatch_checkpoint(using: str, claim: _Claim) -> tuple[dict[str, st
     quote = connection.ops.quote_name
     lease_table = quote(cast(Any, MigrationLease)._meta.db_table)
     job_table = quote(cast(Any, MigrationJob)._meta.db_table)
-    _bound_lock_timeout(using)
+    _bound_lock_wait(connection)
     with connection.cursor() as cursor:
         cursor.execute(
             f"""
@@ -756,7 +749,9 @@ def _apply_row(
 
     def lock_job() -> None:
         nonlocal locked
-        lease, job, _ = _lock_claim(spec.using, claim)
+        # _commit_prepared has just set the transaction-local lock timeout,
+        # before invoking this ledger callback and before taking any lock.
+        lease, job, _ = _lock_claim(spec.using, claim, timeout_bound=True)
         scope.check()
         _check_checkpoint(spec, job, cursor)
         locked = (lease, job)

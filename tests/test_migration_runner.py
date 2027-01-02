@@ -401,6 +401,82 @@ class _RunnerContract(unittest.TestCase):
         # A failed job-lock attempt must release the gate's earlier lease lock.
         self.assertTrue(gate())
 
+    def test_bound_lock_timeout_exact_cap_and_session_restore(self):
+        from django_cryptic_fields.maintenance.row import _bound_lock_wait
+
+        connection = connections["default"]
+
+        def setting(name):
+            with connection.cursor() as cur:
+                cur.execute("SELECT pg_catalog.current_setting(%s)", [name])
+                return cur.fetchone()[0]
+
+        def set_session(name, value):
+            with connection.cursor() as cur:
+                cur.execute("SELECT pg_catalog.set_config(%s, %s, false)", [name, value])
+
+        original_style, original_timeout = setting("intervalstyle"), setting("lock_timeout")
+        try:
+            for style in ("postgres", "postgres_verbose", "sql_standard", "iso_8601"):
+                set_session("intervalstyle", style)
+                for ms in (0, 1, 200, 4999, 5000, 5001, 60000, 3600000, 2147483647):
+                    with self.subTest(style=style, timeout=ms):
+                        set_session("lock_timeout", str(ms))
+                        before = setting("lock_timeout")
+                        for rollback in (False, True):
+                            with transaction.atomic(using="default"):
+                                _bound_lock_wait(connection)
+                                with connection.cursor() as cur:
+                                    cur.execute(
+                                        "SELECT setting::integer FROM pg_catalog.pg_settings "
+                                        "WHERE name = 'lock_timeout'"
+                                    )
+                                    self.assertEqual(
+                                        cur.fetchone()[0], min(ms, 5000) if ms else 5000
+                                    )
+                                if rollback:
+                                    transaction.set_rollback(True, using="default")
+                            self.assertEqual(setting("lock_timeout"), before)
+        finally:
+            set_session("lock_timeout", original_timeout)
+            set_session("intervalstyle", original_style)
+
+    def test_scalar_command_sets_timeout_once_before_ordered_commit_locks(self):
+        _create_source(self.entry, pk="fixture-a", secret="synthetic")
+        job_id = self._create_job()
+        encrypt = AESGCMBackend.encrypt
+        tracking = False
+        locks = []
+
+        def observe(execute, sql, params, many, context):
+            nonlocal tracking
+            if tracking:
+                if "set_config('lock_timeout'" in sql:
+                    locks.append("timeout")
+                if "FOR UPDATE" in sql:
+                    if "migrationlease" in sql:
+                        locks.append("lease")
+                    elif "migrationjob" in sql:
+                        locks.append("job")
+                    elif self.entry._meta.db_table in sql:
+                        locks.append("row")
+                        tracking = False
+            return execute(sql, params, many, context)
+
+        def encrypted(backend, value):
+            nonlocal tracking
+            ciphertext = encrypt(backend, value)
+            tracking = True
+            return ciphertext
+
+        with (
+            patch.object(AESGCMBackend, "encrypt", encrypted),
+            connections["default"].execute_wrapper(observe),
+        ):
+            report = _command(job_id=job_id, **_LIMITS)[0]
+        self.assertEqual((report["state"], report["migrated"]), ("scan_finished", 1))
+        self.assertEqual(locks, ["timeout", "lease", "job", "row"])
+
     def test_scalar_command_pause_between_phases_requires_fresh_gate(self):
         runner, jobs, _ = _types()
         _create_source(self.entry, pk="fixture-a", secret="synthetic")
