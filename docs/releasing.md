@@ -22,11 +22,15 @@ Release; TestPyPI never creates a GitHub Release.
    | TestPyPI | `testpypi-build` | `testpypi` | `DCF_TEST_RELEASE_ENABLED` |
    | PyPI | `release-build` | `pypi` | `DCF_RELEASE_ENABLED` |
 
-   On each require independent reviewers, prevent self-review, and allow exactly
-   one deployment tag policy, `v*`; do not allow branch deployment, implicit
-   environment creation or administrative bypass. The preflight checks existing
-   environments, reviewer requirements and tag policies via GitHub's API. Branch
-   protection, immutable tag rules and bypass restrictions remain owner-managed.
+   On each require at least one reviewer, disable administrative bypass, and
+   allow exactly one deployment tag policy, `v*`; do not allow branch deployment
+   or implicit environment creation. For both production environments, prevent
+   self-review. For the two TestPyPI environments only, an owner may allow a
+   single maintainer to approve their own dispatch; manual reviewer approval is
+   still required. The preflight requires an explicit self-review policy and
+   checks existing environments, reviewer requirements, administrative bypass
+   and tag policies via GitHub's API. Branch protection and immutable tag rules
+   remain owner-managed.
 4. Configure [Trusted Publishing](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
    **separately** on the approved registry's `django-cryptic-fields` project:
    owner `mes-systems`, repository `django-cryptic-fields`, workflow

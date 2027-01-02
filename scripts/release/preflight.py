@@ -46,21 +46,36 @@ def validate_context(ctx, env):
     )
 
 
-def validate_environment(environment, rules, name):
+def validate_environment(environment, rules, name, *, allow_self_review=False):
     require(environment.get("name") == name, "wrong release environment")
     require(
         environment.get("deployment_branch_policy")
         == {"protected_branches": False, "custom_branch_policies": True},
         "require explicit release tag deployment policies",
     )
+    require(environment.get("can_admins_bypass") is False, "administrative bypass is forbidden")
     reviews = [
         rule for rule in environment["protection_rules"] if rule["type"] == "required_reviewers"
     ]
+    require(len(reviews) == 1, "require exactly one deployment reviewer rule")
+    reviewers = reviews[0].get("reviewers")
     require(
-        len(reviews) == 1
-        and reviews[0].get("prevent_self_review") is True
-        and bool(reviews[0].get("reviewers")),
-        "require independent deployment reviewers",
+        isinstance(reviewers, list)
+        and bool(reviewers)
+        and all(
+            isinstance(entry, dict)
+            and entry.get("type") in ("User", "Team")
+            and isinstance(entry.get("reviewer"), dict)
+            and type(entry["reviewer"].get("id")) is int
+            and entry["reviewer"]["id"] > 0
+            for entry in reviewers
+        ),
+        "require deployment reviewers",
+    )
+    prevent_self_review = reviews[0].get("prevent_self_review")
+    require(
+        prevent_self_review is True or (allow_self_review and prevent_self_review is False),
+        "require explicit self-review policy; production requires independent reviewers",
     )
     require(
         len(rules) == 1 and rules[0].get("type") == "tag" and rules[0]["name"] == "v*",
@@ -120,7 +135,11 @@ def validate_gate(ctx, env):
         response = api(f"environments/{name}/deployment-branch-policies", per_page=100)
         rules = response["branch_policies"]
         require(response["total_count"] == len(rules), "incomplete deployment policies")
-        validate_environment(environment, rules, name)
+        # Only the explicitly selected TestPyPI policy permits a maintainer to
+        # approve their own dispatch. Both protected environments still require approval.
+        validate_environment(
+            environment, rules, name, allow_self_review=ctx["release_target"] == "testpypi"
+        )
     for workflow in WORKFLOWS:
         response = api(
             f"actions/workflows/{workflow}/runs",
