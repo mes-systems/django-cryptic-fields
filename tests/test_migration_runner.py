@@ -1808,7 +1808,10 @@ def _run(mode: str) -> int:
                 suite = unittest.defaultTestLoader.loadTestsFromTestCase(_RunnerContract)
                 result = unittest.TextTestRunner(verbosity=2).run(suite)
                 return int(
-                    not result.testsRun or not result.wasSuccessful() or bool(result.skipped)
+                    not result.testsRun
+                    or not result.wasSuccessful()
+                    or bool(result.skipped)
+                    or bool(result.expectedFailures)
                 )
             finally:
                 MigrationExecutor(connection).migrate([(_LEDGER, None)])

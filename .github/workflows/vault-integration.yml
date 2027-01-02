@@ -4,6 +4,14 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call:
+    inputs:
+      artifact-id:
+        type: string
+        required: true
+      release-target:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -21,6 +29,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Select the exact wheel for release qualification
+        if: github.event_name == 'workflow_dispatch'
+        uses: ./.github/actions/release-wheel
+        with:
+          artifact-id: ${{ inputs.artifact-id }}
+          release-target: ${{ inputs.release-target }}
+          destination: ${{ runner.temp }}/dcf-vault-wheels
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.15'
@@ -30,7 +45,7 @@ jobs:
           # HashiCorp's vault_2.2.3_SHA256SUMS, pinned here independently of the download.
           VAULT_ZIP_SHA256: '20510e55f84c231b78d216539fa0fc8e0116ce1e67ddd6b0f6d57eb730fc3216'
         run: |
-          set -u
+          set -eu
           directory="$RUNNER_TEMP/dcf-vault"
           mkdir -m 700 "$directory"
           cd "$directory"
@@ -43,9 +58,13 @@ jobs:
           unzip -q "$archive" vault
       - name: Build and install the wheel with the Vault extra
         run: |
-          set -u
+          set -eu
           wheels="$RUNNER_TEMP/dcf-vault-wheels"
-          python -m pip wheel --no-deps --wheel-dir "$wheels" .
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
+            python -m pip wheel --no-deps --wheel-dir "$wheels" .
+          else
+            test -d "$RUNNER_TEMP/dcf-vault-wheels"
+          fi
           python -m venv "$RUNNER_TEMP/dcf-vault-installed"
           installed="$RUNNER_TEMP/dcf-vault-installed/bin/python"
           set -- "$wheels/"*.whl
@@ -57,7 +76,7 @@ jobs:
         env:
           DCF_TEST_VAULT_BINARY: ${{ runner.temp }}/dcf-vault/vault
         run: |
-          set -u
+          set -eu
           test -x "$DCF_TEST_VAULT_BINARY"
           "$RUNNER_TEMP/dcf-vault-installed/bin/python" -I -c 'import ssl,sys; print(sys.version, ssl.OPENSSL_VERSION)'
           timeout --kill-after=5s 90s "$RUNNER_TEMP/dcf-vault-installed/bin/python" \

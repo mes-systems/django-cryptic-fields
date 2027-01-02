@@ -1704,7 +1704,12 @@ def _run(mode: str) -> int:
             suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(_TypedOrmContract))
             suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(_BlindIndexOrmContract))
             result = unittest.TextTestRunner(verbosity=2).run(suite)
-            return int(not result.testsRun or not result.wasSuccessful() or bool(result.skipped))
+            return int(
+                not result.testsRun
+                or not result.wasSuccessful()
+                or bool(result.skipped)
+                or bool(result.expectedFailures)
+            )
         finally:
             db.connections.close_all()
 

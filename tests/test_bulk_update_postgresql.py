@@ -724,7 +724,12 @@ def _postgresql(app, schema, stock, batched, adapters):
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Contract)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
-    return int(result.testsRun == 0 or bool(result.skipped) or not result.wasSuccessful())
+    return int(
+        result.testsRun == 0
+        or bool(result.skipped)
+        or bool(result.expectedFailures)
+        or not result.wasSuccessful()
+    )
 
 
 def _vault(directory, app, schema, stock, batched, adapters):

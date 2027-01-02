@@ -56,6 +56,7 @@ an explicitly configured envelope resolver and stable field identities.
 | Use Celery or Django Tasks for migration | [Background migration](docs/background-migration.md) |
 | Inventory ciphertext and plan key retirement | [Inventory and retirement](docs/inventory.md) |
 | Contribute and run tests | [Development](docs/development.md) |
+| Publish a reviewed package release | [Releasing](docs/releasing.md) |
 
 These documentation links are relative to the source repository. The source distribution includes the Markdown documentation and skill; wheel
 metadata includes this README, not those files.

@@ -4,6 +4,14 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call:
+    inputs:
+      artifact-id:
+        type: string
+        required: true
+      release-target:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -49,6 +57,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Select the exact wheel for release qualification
+        if: github.event_name == 'workflow_dispatch'
+        uses: ./.github/actions/release-wheel
+        with:
+          artifact-id: ${{ inputs.artifact-id }}
+          release-target: ${{ inputs.release-target }}
+          destination: ${{ runner.temp }}/dcf-fields-wheels
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: ${{ matrix.python }}
@@ -60,7 +75,11 @@ jobs:
           set -eu
           py="$RUNNER_TEMP/dcf-fields-installed/bin/python"
           wheels="$RUNNER_TEMP/dcf-fields-wheels"
-          python -m pip wheel --no-deps --wheel-dir "$wheels" .
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
+            python -m pip wheel --no-deps --wheel-dir "$wheels" .
+          else
+            test -d "$RUNNER_TEMP/dcf-fields-wheels"
+          fi
           python -m venv "$RUNNER_TEMP/dcf-fields-installed"
           set -- "$wheels/"*.whl
           test "$#" -eq 1

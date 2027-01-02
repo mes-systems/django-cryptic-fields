@@ -1,0 +1,3 @@
+# Build requirements for the release artifacts, not runtime dependencies.
+setuptools==84.2.1
+wheel==0.48.0

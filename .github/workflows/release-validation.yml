@@ -1,0 +1,69 @@
+name: Release pipeline validation
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  DCF_RELEASE_TARGET: validation
+
+jobs:
+  dry-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.14.0'
+          enable-cache: false
+      - name: Build distributions and test release gates without OIDC
+        id: manifest
+        run: |
+          set -euo pipefail
+          uv venv --python "$(command -v python)" "$RUNNER_TEMP/release-tools"
+          uv pip install --python "$RUNNER_TEMP/release-tools/bin/python" --require-hashes -r scripts/release/verify-requirements.txt
+          py="$RUNNER_TEMP/release-tools/bin/python"
+          "$py" -m unittest discover -s scripts/release/tests -v
+          uv build --no-sources --no-create-gitignore --build-constraint scripts/release/build-constraints.txt --out-dir release-artifacts/dist
+          "$py" scripts/release/artifacts.py create
+          "$py" scripts/release/artifacts.py verify
+      - name: Exercise exact wheel and sdist without signing or publishing
+        env:
+          WHEEL: ${{ steps.manifest.outputs.wheel }}
+          SDIST: ${{ steps.manifest.outputs.sdist }}
+        run: |
+          set -euo pipefail
+          bash scripts/release/test-wheel.sh "$PWD/release-artifacts/dist/$WHEEL" "$RUNNER_TEMP/release-smoke"
+          uv venv --python "$(command -v python)" "$RUNNER_TEMP/release-sdist"
+          uv pip install --python "$RUNNER_TEMP/release-sdist/bin/python" --only-binary cryptography \
+            --build-constraint scripts/release/build-constraints.txt "release-artifacts/dist/$SDIST"
+          "$RUNNER_TEMP/release-sdist/bin/python" -I -c "import django_cryptic_fields"
+      - name: Verify uv groups both supplied sidecars per file without signing or uploading
+        env:
+          WHEEL: ${{ steps.manifest.outputs.wheel }}
+          SDIST: ${{ steps.manifest.outputs.sdist }}
+        run: |
+          set -euo pipefail
+          # These are deliberately fake sidecars to test uv's transport grouping,
+          # not cryptographically valid proof. The actual publisher verifies all proofs.
+          directory="$RUNNER_TEMP/uv-transport"
+          mkdir "$directory"
+          for file in "$WHEEL" "$SDIST"; do
+            cp "release-artifacts/dist/$file" "$directory/$file"
+            printf '{}' > "$directory/$file.slsa.attestation"
+            printf '{}' > "$directory/$file.publish.attestation"
+          done
+          bash scripts/release/publish.sh dry-run "$directory" "$WHEEL" "$SDIST" > "$RUNNER_TEMP/uv-transport.log" 2>&1
+          test "$(grep -c 'Found attestation for distribution' "$RUNNER_TEMP/uv-transport.log")" -eq 4
+          grep -q 'Checking 2 files' "$RUNNER_TEMP/uv-transport.log"
