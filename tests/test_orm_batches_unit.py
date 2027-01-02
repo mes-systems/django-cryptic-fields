@@ -481,6 +481,7 @@ class OrmBatchBoundaries(unittest.TestCase):
             "document": self.envelope(backend=provider, limits=limits),
             "other": self.envelope(backend=provider, limits=limits, purpose="other"),
         }
+        assert self.reader.select is not None
         self.reader.select.append((Col("table", other), None, None))
         self.reader.col_count = 2
         large, small = b"x" * 1200, b"y"
@@ -642,6 +643,7 @@ class OrmBatchBoundaries(unittest.TestCase):
             )
 
         other = EncryptedTextField(policy="test", purpose="other")
+        assert self.reader.select is not None
         self.reader.select.append((Col("table", other), None, None))
         self.reader.col_count = 2
         adapters = {purpose: binding(purpose, new) for purpose in ("document", "other")}
@@ -705,6 +707,7 @@ class OrmBatchBoundaries(unittest.TestCase):
             )
 
         others = [EncryptedTextField(policy="test", purpose=name) for name in ("two", "three")]
+        assert self.reader.select is not None
         self.reader.select.extend((Col("table", field), None, None) for field in others)
         self.reader.col_count = 3
         adapters = {purpose: binding(purpose, new) for purpose in ("document", "two", "three")}

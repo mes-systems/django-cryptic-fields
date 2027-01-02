@@ -964,6 +964,7 @@ def _cross_field_vault_contract(
     adapters: _Adapters, adapter, route, shared, separate_instance, separate_key, other_route, audit
 ) -> None:
     class CrossRecord(models.Model):
+        objects = models.Manager()
         slug = models.CharField(max_length=20, unique=True)
         secret = EncryptedTextField(policy=_POLICY, purpose="cross.secret")
         other = EncryptedTextField(policy="second-policy", purpose="cross.other")
@@ -1133,6 +1134,7 @@ def _cross_field_vault_contract(
 
 def _bounded_cross_field_vault_contract(adapters, adapter, route, audit, capped_provider):
     class BudgetRecord(models.Model):
+        objects = models.Manager()
         primary = EncryptedTextField(policy=_POLICY, purpose="budget.primary", null=True)
         secondary = EncryptedTextField(policy=_POLICY, purpose="budget.secondary", null=True)
 
