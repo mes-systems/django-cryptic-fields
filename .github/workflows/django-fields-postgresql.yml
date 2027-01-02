@@ -18,8 +18,8 @@ jobs:
       matrix:
         include:
           - {python: '3.10', django: '==5.2', celery: true}
-          - {python: '3.13', django: '>=6.0,<6.1', celery: true}
-          - {python: '3.15', django: '>=6.1.3,<6.2'}
+          - {python: '3.13', django: '>=6.0,<6.1', celery: true, django-tasks: true}
+          - {python: '3.15', django: '>=6.1.3,<6.2', django-tasks: true}
     services:
       postgres:
         # Docker Official Image postgres:17.12-bookworm.
@@ -73,6 +73,14 @@ jobs:
           timeout --kill-after=5s 120s "$py" -I tests/test_migration_runner.py postgresql
           timeout --kill-after=5s 120s "$py" -I tests/test_migration_dispatch.py postgresql
           timeout --kill-after=5s 120s "$py" -I tests/test_migration_inventory.py postgresql
+      - name: Verify Django 5.2 refuses the optional Tasks executor
+        if: matrix.python == '3.10'
+        env:
+          DCF_TEST_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          set -eu
+          py="$RUNNER_TEMP/dcf-fields-installed/bin/python"
+          timeout --kill-after=5s 60s "$py" -I tests/test_migration_django_tasks_live.py unsupported
       - name: Require actual Celery prefork recovery on PostgreSQL and Redis
         if: matrix.celery
         env:
@@ -96,6 +104,19 @@ jobs:
           "$py" -m pip install "$1[celery]"
           "$py" -m pip check
           "$py" -I tests/test_migration_celery.py unsupported
+      - name: Require real Django Tasks worker loss and recovery on PostgreSQL
+        if: matrix['django-tasks']
+        env:
+          DJANGO_RANGE: ${{ matrix.django }}
+          DCF_TEST_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          set -eu
+          py="$RUNNER_TEMP/dcf-fields-installed/bin/python"
+          set -- "$RUNNER_TEMP/dcf-fields-wheels/"*.whl
+          test "$#" -eq 1
+          "$py" -m pip install "$1[django-tasks]" "Django$DJANGO_RANGE"
+          "$py" -m pip check
+          timeout --kill-after=5s 180s "$py" -I tests/test_migration_django_tasks_live.py live
       - name: Require real PostgreSQL and strict Vault route migration together
         if: matrix.python == '3.15'
         env:

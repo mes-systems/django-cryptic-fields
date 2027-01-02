@@ -11,10 +11,11 @@ import re
 import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from uuid import UUID
 
 from django.conf import settings
 from django.utils.module_loading import import_string
+
+from ._delivery import ReconciliationReport, canonical_uuid
 
 if TYPE_CHECKING:
     from celery import Celery
@@ -41,13 +42,6 @@ class CeleryMigrationError(Exception):
 class CeleryMigrationConfig:
     database: str
     queue: str
-
-
-@dataclass(frozen=True, slots=True)
-class ReconciliationReport:
-    reserved: int
-    published: int
-    publication_uncertain: int
 
 
 def _celery_class() -> type[Celery]:
@@ -211,21 +205,11 @@ def reconcile(using: str) -> ReconciliationReport:
     return ReconciliationReport(len(publications), published, len(publications) - published)
 
 
-def _canonical_uuid(value: object) -> UUID | None:
-    if type(value) is not str or len(value) != 36:
-        return None
-    try:
-        identifier = UUID(value)
-    except ValueError:
-        return None
-    return identifier if str(identifier) == value else None
-
-
 def _deliver(*args: object, **kwargs: object) -> None:
     if kwargs or len(args) != 3 or type(args[0]) is not str or len(args[0]) > 128:
         return
     using = args[0]
-    job_id, batch_id = (_canonical_uuid(value) for value in args[1:])
+    job_id, batch_id = (canonical_uuid(value) for value in args[1:])
     if job_id is None or batch_id is None:
         return
     try:

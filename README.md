@@ -14,7 +14,7 @@ An explicit envelope adapter adds an authenticated storage format and logical
 key routing. The Django field API provides encrypted text, email/URL, binary,
 JSON and numeric columns, with an explicit opt-in blind equality API for text.
 An opt-in PostgreSQL maintenance app supports explicit logical-route migrations
-with a bounded synchronous runner or separately configured Celery dispatch.
+with a bounded synchronous runner or separately configured Celery or Django Tasks dispatch.
 Explicit authenticated inventory and native Vault rewrap of raw Transit
 ciphertexts support operator-managed retirement; keys are never retired or
 destroyed automatically.
@@ -1056,7 +1056,7 @@ rather than truncating an identifier or advancing the checkpoint:
 python manage.py migrate dcf_maintenance --database default
 ```
 
-This app has no mandatory Celery or Vault dependency. Choose a single canonical
+This app has no mandatory task backend or Vault dependency. Choose a single canonical
 Django alias for each physical database and do not point different named aliases
 at the same maintenance tables. The job, fence, and target row share one
 transaction domain. A single valid fenced lease admits one synchronous runner
@@ -1152,7 +1152,8 @@ Python 3.10–3.14. Python 3.15 does not install this extra's Celery dependency
 and cannot register these tasks, even if Celery is installed separately. The
 base package and synchronous runner still support Python 3.15. If a Vault
 policy requires a TLS/runtime capability unavailable to your Celery workers,
-use the synchronous runner on a compatible runtime; do not lower the policy.
+use the synchronous runner or a separately configured Django Tasks worker on
+a compatible runtime; do not lower the policy.
 
 Choose **one** canonical alias to one physical PostgreSQL database for this
 deployment of the background runner. Keep the same alias, application schema,
@@ -1279,6 +1280,112 @@ There is no exactly-once broker delivery guarantee, and stale physical
 messages can remain until expiration or consumption. Bound broker retention
 and queue length separately where available; monitor the dedicated queue and
 the last durable progress, not the task result backend.
+
+### Optional Django Tasks background runner (E.3)
+
+[Django Tasks](https://docs.djangoproject.com/en/6.1/topics/tasks/) defines
+how to enqueue tasks, not how to run a production worker. DCF supports this
+executor with stable Django 6.0/6.1 on Linux CPython 3.12–3.15, PostgreSQL and
+[django-ox 1.10.0](https://pypi.org/project/django-ox/1.10.0/) (no Redis or
+RabbitMQ). Install the `django-cryptic-fields[django-tasks]` extra alongside
+a supported Django version. The extra does not upgrade Django 5.2 or
+configure a worker. The backport, Immediate/Dummy backends and unqualified
+third-party backends are not supported for this executor.
+
+Use one canonical PostgreSQL alias for the target rows, DCF ledger and
+`OxTask` writes. Keep a stable schema and the same alias, resolver, route and
+queue settings across dispatchers and workers. If you use a database router,
+its unconditional write decision for the `django_ox.OxTask` model must be this
+alias; do not send these task rows to a replica or change the route at runtime.
+Configure finite PostgreSQL connection, lock and statement deadlines for this
+maintenance connection and finite provider I/O timeouts. The publisher uses
+your database connection limits; it supplies no separate network watchdog.
+
+Add `"django_ox"` to `INSTALLED_APPS` alongside the opt-in DCF maintenance app.
+Add the dedicated alias to your project's existing `TASKS` without replacing
+the application's default backend. If defining `TASKS` for the first time,
+also include Django's default ImmediateBackend or your ordinary backend as
+the `default` entry (the maintenance task never uses it):
+
+```python
+DCF_MIGRATION_TASKS_DATABASE = "default"
+DCF_MIGRATION_TASKS_BACKEND = "dcf_rewrap"
+DCF_MIGRATION_TASKS_QUEUE = "crypto_maintenance"
+
+TASKS["dcf_rewrap"] = {
+    "BACKEND": "django_ox.backend.OxBackend",
+    "QUEUES": ["crypto_maintenance"],
+    "OPTIONS": {"MAX_ATTEMPTS": 1, "TASK_TIMEOUT": 70, "TASK_TIMEOUT_GRACE": 20},
+}
+```
+
+That physical queue name must be reserved across the whole Ox task table.
+Ox workers claim by queue name, not by backend alias; ordinary workers must
+not select this queue or use an all-queues wildcard, even if their settings
+are in another process. The DCF backend accepts no schedules, custom worker
+or per-queue timeout overrides. DCF isolates **claims** to the dedicated
+queue; Ox's reaper also processes expired task leases for other queues in
+the same task table. If this shared cleanup is not acceptable, only use
+E.3 where its task table has no ordinary tasks. Queue rows and publisher
+credentials must be writable only by trusted application services.
+
+Before enabling E.3, stop and drain every pre-E.3 background dispatcher and
+worker on this ledger. Apply the schema changes and deploy executor-aware
+code to both transports. Existing plans keep their original Celery owner and
+publication/checkpoint state. An executor choice is fixed for the job UUID;
+no settings change, resume or retry can hand a job over to another executor.
+Downgrading the ledger with Django Tasks plans present is refused, rather than
+silently converting them to Celery. Use Django's `migrate` command, not a
+generated/raw SQL script, for this guarded migration. Do not run old
+background code against an E.3 ledger. A transport switch requires an explicitly scoped new job after
+stopping and draining the old one; do not reset its plan or checkpoints.
+
+```shell
+python manage.py migrate dcf_maintenance --database default
+python manage.py migrate django_ox --database default
+python manage.py ox_worker --database default --backend dcf_rewrap \
+  --queues crypto_maintenance --concurrency 1
+```
+
+Run that worker under a process supervisor that restarts a failed/recycled
+process. Use that dedicated worker configuration exactly; do not override
+its timeout or recycle grace through an alternate launcher. Each Ox row
+permits one attempt. The worker's cooperative timeout is 70 s with a 20 s
+hard recycle grace, less than the DCF lease of 120 s. A
+cooperative interruption inside the migration can pause the job with a
+sanitized error; inspect the ledger and resume it after resolving the cause.
+A process loss or watchdog recycle with an unfinished durable claim is
+reconciled after expiration. Never use the Ox task result as proof that a
+row migrated.
+
+After the same dry-run and explicit scope approval as E.1, schedule and
+retain the job UUID:
+
+```shell
+python manage.py crypto_rewrap_enqueue --database default --executor django-tasks \
+  --model contacts.Contact --field email --job-id "$JOB_ID" \
+  --from-key aes_256_gcm:contact-old:1 --to-key aes_256_gcm:contact-new:2
+python manage.py crypto_rewrap_enqueue --database default --executor django-tasks \
+  --job-id "$JOB_ID" --resume
+python manage.py crypto_rewrap_enqueue --database default --executor django-tasks --reconcile
+```
+
+Use the reconciliation command every 15–30 seconds via an external timer,
+and use `crypto_rewrap --status/--pause/--cancel` as for E.1. If both
+executors are in use on one ledger, give each its own one-shot timer. The
+same PostgreSQL lease, row reservation pacing, logical capacity, FIFO
+admission and outage circuit apply across both. Both timers must run if
+both executors own runnable jobs; earlier due work reserves its place in
+the admission window even when that executor's timer is temporarily down.
+A faster timer cannot bypass older jobs to claim their slots. The adapter
+sends only the alias, job UUID and
+delivery UUID after the ledger commits. It does not requeue a failure,
+expose application data, or install migrations, schedules or workers on its
+own. Queue receipts and results report transport activity only. Monitor both
+the dedicated queue and the DCF ledger; prune finished Ox rows under your
+normal retention policy. Old ready rows from unknown publications can
+remain until consumed, but their generations are fenced. The ledger's
+logical slot cap is not a physical task-table row cap.
 
 ### Inventory and operator-owned key lifecycle (E.2)
 

@@ -1,4 +1,4 @@
-"""Explicit opt-in operator command for durable DCF Celery maintenance."""
+"""Explicit opt-in operator command for durable DCF background maintenance."""
 
 from __future__ import annotations
 
@@ -10,16 +10,23 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import DatabaseError
 
 from ....errors import ConfigurationError
-from ... import celery, dispatch, runner
+from ... import celery, dispatch, django_tasks, runner
+from ..._delivery import ReconciliationReport
 from .crypto_rewrap import _duration, _parse_job, _positive_number
 
 
 class Command(BaseCommand):
-    help = "Queue an explicitly scoped DCF PostgreSQL migration through Celery."
+    help = "Queue an explicitly scoped DCF PostgreSQL migration through a configured executor."
     requires_system_checks = ()
 
     def add_arguments(self, parser):
         parser.add_argument("--database", required=True, help="Configured maintenance alias.")
+        parser.add_argument(
+            "--executor",
+            choices=dispatch.DispatchExecutor.values,
+            default=dispatch.DispatchExecutor.CELERY,
+            help="Immutable executor for this job (default celery).",
+        )
         parser.add_argument("--model", help="Django model in app_label.ModelName form.")
         parser.add_argument("--field", help="Local encrypted field name.")
         parser.add_argument("--from-key", help="Source logical route as suite:key-id:version.")
@@ -42,7 +49,11 @@ class Command(BaseCommand):
             self._handle(options)
         except CommandError:
             raise
-        except (celery.CeleryMigrationError, runner.MigrationRunnerError) as error:
+        except (
+            celery.CeleryMigrationError,
+            django_tasks.DjangoTasksMigrationError,
+            runner.MigrationRunnerError,
+        ) as error:
             raise CommandError(str(error)) from None
         except ConfigurationError:
             raise CommandError("Migration configuration is invalid.") from None
@@ -51,7 +62,7 @@ class Command(BaseCommand):
         except Exception:  # noqa: BLE001 - don't echo application data or transport failures
             raise CommandError("Migration enqueue failed; inspect durable job status.") from None
 
-    def _emit(self, result: runner.JobReport | celery.ReconciliationReport) -> None:
+    def _emit(self, result: runner.JobReport | ReconciliationReport) -> None:
         self.stdout.write(json.dumps(asdict(result), default=str, sort_keys=True))
         self.stdout.flush()
 
@@ -76,11 +87,16 @@ class Command(BaseCommand):
         elif not all(value is not None for value in scope):
             raise CommandError("Specify --model, --field, --from-key, and --to-key together.")
 
-        celery.check_publisher(using)
+        try:
+            executor = dispatch.DispatchExecutor(options["executor"])
+        except ValueError:
+            raise CommandError("Invalid background migration executor.") from None
+        adapter = celery if executor == dispatch.DispatchExecutor.CELERY else django_tasks
+        adapter.check_publisher(using)
         if resume:
             if job_id is None:
                 raise CommandError("Specify --job-id to resume a background migration.")
-            self._emit(dispatch.resume_job(using, job_id))
+            self._emit(dispatch.resume_job(using, job_id, executor=executor))
         elif not reconcile_only:
             batch_size, rate_limit, duration, max_in_flight = limits
             model, field, source, target = scope
@@ -93,8 +109,10 @@ class Command(BaseCommand):
                 max_duration=_duration(60 if duration is None else duration),
                 max_in_flight=_positive_number(2 if max_in_flight is None else max_in_flight),
             )
-            self._emit(dispatch.enqueue_job(spec, job_id=job_id, limits=requested))
-        publication = celery.reconcile(using)
+            self._emit(
+                dispatch.enqueue_job(spec, job_id=job_id, limits=requested, executor=executor)
+            )
+        publication = adapter.reconcile(using)
         self._emit(publication)
         if publication.publication_uncertain:
             raise CommandError(

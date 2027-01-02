@@ -29,6 +29,11 @@ class JobError(models.TextChoices):
     DISPATCH_EXHAUSTED = "dispatch_exhausted"
 
 
+class DispatchExecutor(models.TextChoices):
+    CELERY = "celery"
+    DJANGO_TASKS = "django-tasks", "Django Tasks"
+
+
 class MigrationJob(models.Model):
     """A fixed route transition on exactly one local model field and database."""
 
@@ -116,6 +121,7 @@ class MigrationDispatch(models.Model):
 
     if TYPE_CHECKING:
         job_id: UUID
+        executor: str
         batch_size: int
         rate_limit: int
         max_duration: int
@@ -131,6 +137,9 @@ class MigrationDispatch(models.Model):
             on_delete=models.CASCADE,
             related_name="background_dispatch",
         )
+        executor = models.CharField(
+            max_length=12, choices=DispatchExecutor, default=DispatchExecutor.CELERY, editable=False
+        )
         batch_size = models.PositiveSmallIntegerField()
         rate_limit = models.PositiveSmallIntegerField()
         max_duration = models.PositiveSmallIntegerField()
@@ -144,6 +153,10 @@ class MigrationDispatch(models.Model):
 
     class Meta:
         constraints: ClassVar[list[models.CheckConstraint]] = [
+            models.CheckConstraint(
+                condition=models.Q(executor__in=DispatchExecutor.values),
+                name="dcf_dispatch_executor",
+            ),
             models.CheckConstraint(
                 condition=(
                     models.Q(batch_start_scanned__isnull=False)

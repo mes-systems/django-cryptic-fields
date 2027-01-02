@@ -28,7 +28,14 @@ from ..errors import (
     InvalidCiphertextError,
     RetryableTransportError,
 )
-from .models import JobError, JobState, MigrationDispatch, MigrationJob, MigrationLease
+from .models import (
+    DispatchExecutor,
+    JobError,
+    JobState,
+    MigrationDispatch,
+    MigrationJob,
+    MigrationLease,
+)
 from .row import (
     MigrationStorageError,
     RowMigration,
@@ -343,17 +350,25 @@ def _occupied_dispatch_slots(using: str) -> int:
 
 
 def _control(
-    using: str, job_id: UUID, state: JobState, *, require_dispatch: bool | None = None
+    using: str, job_id: UUID, state: JobState, *, executor: DispatchExecutor | None = None
 ) -> JobReport:
     _db(using)
     with transaction.atomic(using=using, durable=True):
         lease = _locked_lease(using)
         job = _job(using, job_id, lock=True)
         dispatch = MigrationDispatch.objects.using(using).filter(pk=job_id).first()
-        if require_dispatch is True and dispatch is None:
-            raise MigrationRunnerError("This job is not scheduled for background migration.")
-        if require_dispatch is False and dispatch is not None:
-            raise MigrationRunnerError("Resume this job with background migration.")
+        if state == JobState.READY:
+            if executor is None and dispatch is not None:
+                raise MigrationRunnerError("Resume this job with background migration.")
+            if executor is not None:
+                if dispatch is None:
+                    raise MigrationRunnerError(
+                        "This job is not scheduled for background migration."
+                    )
+                if dispatch.executor != executor:
+                    raise MigrationRunnerError(
+                        "Resume this job with its existing background executor."
+                    )
         if job.state in (JobState.CANCELLED, JobState.SCAN_FINISHED):
             if job.state == state:
                 return _report(job)
@@ -411,7 +426,7 @@ def cancel(using: str, job_id: UUID) -> JobReport:
 
 
 def resume(using: str, job_id: UUID) -> JobReport:
-    return _control(using, job_id, JobState.READY, require_dispatch=False)
+    return _control(using, job_id, JobState.READY)
 
 
 def _claim_locked(using: str, lease: MigrationLease, job: MigrationJob, now: datetime) -> _Claim:

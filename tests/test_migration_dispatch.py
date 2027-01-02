@@ -18,6 +18,7 @@ import django
 from django.apps import AppConfig
 from django.core.management import call_command
 from django.db import connections, models
+from django.db.migrations.exceptions import IrreversibleError
 from django.db.migrations.executor import MigrationExecutor
 from django.test import override_settings
 
@@ -126,12 +127,17 @@ class _DispatchContract(unittest.TestCase):
             target="aes_256_gcm:fixture:2",
         )
 
-    def _enqueue(self, using="default", *, batch=2, rate=100, cap=2, job_id=None):
+    def _enqueue(self, using="default", *, batch=2, rate=100, cap=2, job_id=None, executor=None):
         dispatch, _, _, _, _ = _components()
         limits = dispatch.DispatchLimits(
             batch_size=batch, rate_limit=rate, max_duration=10, max_in_flight=cap
         )
-        return dispatch.enqueue_job(self._spec(using), limits=limits, job_id=job_id).job_id
+        return dispatch.enqueue_job(
+            self._spec(using),
+            limits=limits,
+            job_id=job_id,
+            executor=dispatch.DispatchExecutor.CELERY if executor is None else executor,
+        ).job_id
 
     @staticmethod
     def _process(publication, using=None):
@@ -551,12 +557,137 @@ class _DispatchContract(unittest.TestCase):
         self.assertTrue(self._process(current))
         self.assertEqual(runner.status("default", job_id).migrated, 3)
 
+    def test_executor_ownership_fences_publication_claim_and_resume(self):
+        dispatch, runner, schedule, _, lease = _components()
+        ox = dispatch.DispatchExecutor.DJANGO_TASKS
+        self._source(2)
+        job_id = self._enqueue(executor=ox)
+        self.assertEqual(self._enqueue(job_id=job_id, executor=ox), job_id)
+        with self.assertRaisesRegex(runner.MigrationRunnerError, "executor is already fixed"):
+            self._enqueue(job_id=job_id)
+        self.assertEqual(dispatch.reserve_publications("default"), ())
+        (delivery,) = dispatch.reserve_publications("default", executor=ox)
+        plan = schedule.objects.get(pk=job_id)
+        self.assertEqual((plan.attempts, plan.publication_id), (1, delivery.batch_id))
+        self.assertFalse(self._process(delivery))
+        plan.refresh_from_db()
+        self.assertEqual((plan.attempts, plan.publication_id), (1, delivery.batch_id))
+        self.assertIsNone(lease.objects.get(pk=1).job_id)
+
+        runner.pause("default", job_id)
+        with self.assertRaisesRegex(runner.MigrationRunnerError, "existing background executor"):
+            dispatch.resume_job("default", job_id)
+        self.assertEqual(runner.status("default", job_id).state, "paused")
+        dispatch.resume_job("default", job_id, executor=ox)
+        (current,) = dispatch.reserve_publications("default", executor=ox)
+        self.assertNotEqual(current.batch_id, delivery.batch_id)
+        self.assertFalse(dispatch.process_batch("default", job_id, delivery.batch_id, executor=ox))
+        self.assertTrue(dispatch.process_batch("default", job_id, current.batch_id, executor=ox))
+        self.assertEqual(runner.status("default", job_id).scanned, 2)
+
+    def test_mixed_executors_share_capacity_pacing_and_exhaustion(self):
+        dispatch, runner, schedule, _, lease = _components()
+        ox = dispatch.DispatchExecutor.DJANGO_TASKS
+        self._source(3)
+        celery_id = self._enqueue(batch=1, cap=2, rate=100)
+        ox_id = self._enqueue(cap=1, rate=10, executor=ox)
+        (one,) = dispatch.reserve_publications("default")
+        self.assertEqual(one.job_id, celery_id)
+        self.assertFalse(dispatch.reserve_publications("default", executor=ox))
+        clock = runner._db_now("default")
+        with patch.object(runner, "_db_now", return_value=clock):
+            self.assertTrue(self._process(one))
+        self.assertEqual(lease.objects.get(pk=1).next_start_at - clock, timedelta(milliseconds=100))
+
+        (two,) = dispatch.reserve_publications("default", executor=ox)
+        self.assertEqual(two.job_id, ox_id)
+        self.assertFalse(dispatch.reserve_publications("default"))
+        for _ in range(4):
+            self._age(ox_id)
+            self.assertFalse(dispatch.reserve_publications("default"))
+            self.assertEqual(len(dispatch.reserve_publications("default", executor=ox)), 1)
+        self._age(ox_id)
+        self.assertFalse(dispatch.reserve_publications("default", executor=ox))
+        self.assertEqual(runner.status("default", ox_id).last_error, "dispatch_exhausted")
+        self.assertIsNone(schedule.objects.get(pk=ox_id).batch_start_scanned)
+        self.assertFalse(dispatch.reserve_publications("default"))
+        runner.cancel("default", ox_id)
+        self.assertEqual(dispatch.reserve_publications("default")[0].job_id, celery_id)
+
+    def test_mixed_timers_do_not_jump_the_global_fifo_window(self):
+        dispatch, runner, schedule, _, _ = _components()
+        ox = dispatch.DispatchExecutor.DJANGO_TASKS
+        self._source(3)
+        ox_id = self._enqueue(batch=1, cap=1, executor=ox)
+        celery_id = self._enqueue(batch=1, cap=1)
+        now = runner._db_now("default")
+        schedule.objects.filter(pk=ox_id).update(next_dispatch_at=now - timedelta(seconds=2))
+        schedule.objects.filter(pk=celery_id).update(next_dispatch_at=now - timedelta(seconds=1))
+
+        # A staggered faster Celery timer cannot repeatedly admit newer work
+        # while the earlier Ox dispatcher is temporarily absent.
+        self.assertFalse(dispatch.reserve_publications("default"))
+        (first,) = dispatch.reserve_publications("default", executor=ox)
+        self.assertEqual(first.job_id, ox_id)
+        self.assertTrue(dispatch.process_batch("default", ox_id, first.batch_id, executor=ox))
+        self.assertEqual(runner.status("default", ox_id).scanned, 1)
+
+        # After the earlier slice advances, the waiting Celery job is first.
+        self.assertFalse(dispatch.reserve_publications("default", executor=ox))
+        (second,) = dispatch.reserve_publications("default")
+        self.assertEqual(second.job_id, celery_id)
+        self.assertTrue(self._process(second))
+        self.assertEqual(runner.status("default", celery_id).scanned, 1)
+
+    def test_model_routed_upgrade_keeps_celery_generation_and_refuses_ox_rollback(self):
+        dispatch, _, schedule, _, _ = _components()
+        ox = dispatch.DispatchExecutor.DJANGO_TASKS
+        previous = (_LEDGER, "0002_background_dispatch")
+        current = (_LEDGER, "0003_dispatch_executor")
+        connection = connections["default"]
+        job_id = self._enqueue()
+        (delivery,) = dispatch.reserve_publications("default")
+
+        class LedgerMigrationRouter:
+            def allow_migrate(self, db, app_label, model_name=None, **hints):
+                if app_label != _LEDGER:
+                    return None
+                historical_model = hints.get("model")
+                # This is the same allowlist decision for both forward and
+                # reverse model DDL, including Django's historical-model hint.
+                return (
+                    db == "default"
+                    and model_name in {"migrationjob", "migrationlease", "migrationdispatch"}
+                    and historical_model is not None
+                    and historical_model._meta.model_name == model_name
+                )
+
+        with override_settings(DATABASE_ROUTERS=[LedgerMigrationRouter()]):
+            MigrationExecutor(connection).migrate([previous])
+            MigrationExecutor(connection).migrate([current])
+            plan = schedule.objects.get(pk=job_id)
+            self.assertEqual(
+                (plan.executor, plan.attempts, plan.publication_id),
+                ("celery", 1, delivery.batch_id),
+            )
+            ox_id = self._enqueue(executor=ox)
+            try:
+                with self.assertRaisesRegex(IrreversibleError, "persisted executor ownership"):
+                    MigrationExecutor(connection).migrate([previous])
+                self.assertEqual(schedule.objects.get(pk=ox_id).executor, ox)
+                self.assertEqual(schedule.objects.get(pk=job_id).publication_id, delivery.batch_id)
+            finally:
+                # Restore a disposable fixture even if the regression allowed
+                # an unexpected downgrade. Never erase production ownership.
+                MigrationExecutor(connection).migrate([current])
+                schedule.objects.filter(pk=ox_id).delete()
+
     def test_upgrade_preserves_partial_sync_checkpoint_lease_and_no_auto_schedule(self):
         dispatch, runner, schedule, _, lease = _components()
         self._source(2)
         job_id = uuid4()
         base = (_LEDGER, "0001_initial")
-        latest = (_LEDGER, "0002_background_dispatch")
+        latest = (_LEDGER, "0003_dispatch_executor")
         connection = connections["default"]
         executor = MigrationExecutor(connection)
         executor.migrate([base])
@@ -643,6 +774,8 @@ def _run() -> int:
                     not result.testsRun or not result.wasSuccessful() or bool(result.skipped)
                 )
             finally:
+                _, _, plans, _, _ = _components()
+                plans.objects.using("default").filter(executor="django-tasks").delete()
                 MigrationExecutor(connection).migrate([(_LEDGER, None)])
         finally:
             connections.close_all()

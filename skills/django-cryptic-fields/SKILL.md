@@ -204,6 +204,14 @@ the default branch matches it.
   status for the durable ledger. The in-flight and pacing limits are
   PostgreSQL-local, not an external provider-wide quota or inventory.
   See README § **Optional background runner with Celery (E.1)**.
+- E.3 uses Django 6.0/6.1 Tasks with the qualified django-ox worker when
+  explicitly configured. Follow README § **Optional Django Tasks background
+  runner (E.3)**, including the dedicated backend/physical queue, finite
+  timeout and supervisor settings, and stable PostgreSQL write alias.
+  Schedule/resume/reconcile with `--executor django-tasks`; existing Celery
+  jobs keep their executor. Do not reassign jobs or rely on Ox retry or result
+  state. Both transports share the same ledger and admission/pacing limits.
+  Drain pre-E.3 dispatchers/workers before enabling E.3.
 - For E.2 inventory, run the documented `crypto_inventory` against explicitly
   scoped fields and a canonical PostgreSQL alias. Treat only authenticated
   counts as evidence, and check incomplete scans, unreadable values and

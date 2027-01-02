@@ -12,7 +12,24 @@ from uuid import UUID, uuid4
 from django.db import transaction
 
 from . import runner
-from .models import JobError, JobState, MigrationDispatch, MigrationJob, MigrationLease
+from .models import (
+    DispatchExecutor,
+    JobError,
+    JobState,
+    MigrationDispatch,
+    MigrationJob,
+    MigrationLease,
+)
+
+__all__ = [
+    "DispatchExecutor",
+    "DispatchLimits",
+    "Publication",
+    "enqueue_job",
+    "process_batch",
+    "reserve_publications",
+    "resume_job",
+]
 
 _PUBLICATION_ATTEMPTS: Final = 5
 # A published message may be slow or its outcome unknown. Give a normal
@@ -51,13 +68,20 @@ class Publication:
     batch_id: UUID
 
 
+def _validate_executor(executor: DispatchExecutor) -> None:
+    if type(executor) is not DispatchExecutor:
+        raise runner.MigrationRunnerError("Invalid background migration executor.")
+
+
 def enqueue_job(
     spec: runner.RowMigration,
     *,
     limits: DispatchLimits = DispatchLimits(),
     job_id: UUID | None = None,
+    executor: DispatchExecutor = DispatchExecutor.CELERY,
 ) -> runner.JobReport:
-    """Durably register a scoped job; a separately configured dispatcher publishes it."""
+    """Durably register a scoped job and its immutable publication executor."""
+    _validate_executor(executor)
     if type(spec) is not runner.RowMigration or type(limits) is not DispatchLimits:
         raise runner.MigrationRunnerError("Invalid background migration scope or limits.")
     using = spec.using
@@ -69,6 +93,10 @@ def enqueue_job(
         now = runner._db_now(using)
         plan = MigrationDispatch.objects.using(using).filter(pk=job.id).first()
         if plan is not None:
+            if plan.executor != executor:
+                raise runner.MigrationRunnerError(
+                    "The background migration executor is already fixed."
+                )
             if _limits(plan) != limits:
                 raise runner.MigrationRunnerError("Background migration limits are already fixed.")
             return runner._report(job)
@@ -86,6 +114,7 @@ def enqueue_job(
             [
                 MigrationDispatch(
                     job_id=job.id,
+                    executor=executor,
                     batch_size=limits.batch_size,
                     rate_limit=limits.rate_limit,
                     max_duration=limits.max_duration,
@@ -97,9 +126,12 @@ def enqueue_job(
         return runner._report(job)
 
 
-def resume_job(using: str, job_id: UUID) -> runner.JobReport:
-    """Resume only a paused background job; earlier deliveries remain fenced."""
-    return runner._control(using, job_id, JobState.READY, require_dispatch=True)
+def resume_job(
+    using: str, job_id: UUID, *, executor: DispatchExecutor = DispatchExecutor.CELERY
+) -> runner.JobReport:
+    """Resume a paused job using its existing executor; earlier deliveries stay fenced."""
+    _validate_executor(executor)
+    return runner._control(using, job_id, JobState.READY, executor=executor)
 
 
 def _limits(plan: MigrationDispatch) -> DispatchLimits:
@@ -141,8 +173,13 @@ def _publish(
     return Publication(using, plan.job_id, batch_id)
 
 
-def reserve_publications(using: str) -> tuple[Publication, ...]:
-    """Commit a bounded set of publications; send them only after this call returns.
+def reserve_publications(
+    using: str, *, executor: DispatchExecutor = DispatchExecutor.CELERY
+) -> tuple[Publication, ...]:
+    """Commit a bounded set of publications for one executor, then send them.
+
+    The lease, pacing, capacity and admission circuit are shared across all
+    executors. Only the owning executor can allocate a new generation.
 
     There is no success mark from the broker: eventual consumption is evident
     in the durable ledger. A failed/unknown publication or lost worker is
@@ -151,6 +188,7 @@ def reserve_publications(using: str) -> tuple[Publication, ...]:
     until explicitly addressed; existing descriptors can still reconcile.
     Old deliveries are harmless, not recalled from the broker.
     """
+    _validate_executor(executor)
     runner._db(using)
     result: list[Publication] = []
     with transaction.atomic(using=using, durable=True):
@@ -162,7 +200,9 @@ def reserve_publications(using: str) -> tuple[Publication, ...]:
             # execution slot. The next reconciliation can fill it promptly.
             return ()
         plans = MigrationDispatch.objects.using(using).filter(job__database_alias=using)
-        pending = plans.filter(batch_start_scanned__isnull=False).order_by("next_dispatch_at")
+        pending = plans.filter(executor=executor, batch_start_scanned__isnull=False).order_by(
+            "next_dispatch_at"
+        )
         # At most eight occupied descriptors in the entire physical DB.
         for plan in pending:
             job = runner._job(using, plan.job_id, lock=True)
@@ -206,14 +246,26 @@ def reserve_publications(using: str) -> tuple[Publication, ...]:
             next_dispatch_at__lte=now,
             job__state__in=_RUNNABLE,
         ).order_by("next_dispatch_at", "job_id")[:free]
+        # Admit the oldest eligible plans across both lanes. An executor can
+        # publish only its own share of this global FIFO window; a faster
+        # timer must not continually step around earlier work on another lane.
         for plan in waiting:
+            if plan.executor != executor:
+                continue
             job = runner._job(using, plan.job_id, lock=True)
             result.append(_publish(using, plan, now, start_scanned=job.scanned))
     return tuple(result)
 
 
-def process_batch(using: str, job_id: UUID, batch_id: UUID) -> bool:
-    """Accept the exact current delivery at most once; checkpoint each accounted row."""
+def process_batch(
+    using: str,
+    job_id: UUID,
+    batch_id: UUID,
+    *,
+    executor: DispatchExecutor = DispatchExecutor.CELERY,
+) -> bool:
+    """Accept a current delivery only once and only on its persisted executor."""
+    _validate_executor(executor)
     runner._db(using)
     runner._job_id(job_id)
     if type(batch_id) is not UUID:
@@ -224,7 +276,9 @@ def process_batch(using: str, job_id: UUID, batch_id: UUID) -> bool:
         now = runner._db_now(using)
         plan = (
             MigrationDispatch.objects.using(using)
-            .filter(pk=job_id, publication_id=batch_id, job__database_alias=using)
+            .filter(
+                pk=job_id, publication_id=batch_id, executor=executor, job__database_alias=using
+            )
             .first()
         )
         if plan is None:
