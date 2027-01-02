@@ -182,6 +182,18 @@ the default branch matches it.
   handling, resumability after interruption, and that concurrent user writes are
   not overwritten. If a capability is absent, do not emulate it in a one-off
   production script.
+- For E.0, use the explicitly installed PostgreSQL maintenance app and
+  `crypto_rewrap` for bounded logical-route migration. Activate the target
+  writer first, keep the old reader, and specify exact model, field, database,
+  source and target routes. The row primitive authenticates the original raw
+  ciphertext, prepares outside the row lock, locks/re-reads and compares raw
+  bytes before a guarded replacement; never reproduce this with `decrypt` plus
+  an unguarded save or `update`. Do not invoke it inside a transaction, switch
+  routes mid-job, or use a debug query cursor. Preserve independently keyed
+  blind prefixes; native Vault rewrap, Celery dispatch, authoritative retirement
+  inventory and RST-specific legacy conversion are separate features. Use
+  the documented dry-run, status/resume, pause/cancel and bounded runner limits.
+  A finished keyset scan is not evidence that a key can be retired.
 - Do not start a live backfill, change a live key policy, retire a key, or queue
   background operations without separate authorization and an accepted rollback
   plan. Report the exact version, supported path, test coverage, and any
