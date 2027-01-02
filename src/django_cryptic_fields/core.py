@@ -240,6 +240,12 @@ class BackendRegistry:
         # envelope binding. Actual operations still resolve and enforce policy.
         return _has_sync_batch(self._backends[alias])
 
+    def _native_sync_provider(self, alias: str) -> BatchCryptoBackend | None:
+        # Use the actual registered provider/adapter identity, not user-facing
+        # names or equal configuration. Separate sync adapters have separate gates.
+        provider = self._backends[alias]
+        return provider if _has_sync_batch(provider) else None
+
     def encrypt(self, plaintext: bytes, *, backend: str | None = None) -> bytes:
         """Encrypt bytes using the chosen backend; a failure is not retried elsewhere."""
         if not is_bytes(plaintext):

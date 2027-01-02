@@ -634,6 +634,17 @@ class VaultTransitBackend:
             2**31 - 1 if encrypt and self._profile._strict_pqc else None,
         )
 
+    def _envelope_batch_group_fits(self, lengths: tuple[int, ...], *, encrypt: bool) -> bool:
+        from ._vault_batch import fits_group
+
+        return fits_group(
+            lengths,
+            self._max_batch_items,
+            self._max_batch_bytes,
+            "encrypt" if encrypt else "decrypt",
+            2**31 - 1 if encrypt and self._profile._strict_pqc else None,
+        )
+
     def _preflight_envelope_batch(self, values: tuple[bytes, ...], *, encrypt: bool) -> None:
         from ._vault_batch import preflight
 

@@ -872,22 +872,42 @@ Note.objects.bulk_create([Note(subject="a", body=""), Note(subject="b", body=Non
   can appear in the same projection. An unknown converter or expression
   conversion anywhere in the projection leaves that read on Django's scalar
   path, including app-defined converters and custom DCF field subclasses.
-  RawQuerySet conversion also remains scalar. Normal caching, deferred loads, prefetching, async ORM, NULL and empty-value
-  semantics remain Django's. Async ORM still uses synchronous crypto in
-  Django's worker thread; it does not switch Vault to native async I/O.
+  RawQuerySet conversion also remains scalar. Normal caching, deferred loads,
+  prefetching, async ORM, NULL and empty-value semantics remain Django's.
+  Async ORM still uses synchronous crypto in Django's worker thread; it does
+  not switch Vault to native async I/O.
 - Within one Django bulk INSERT, DCF prepares each logical value when Django
   calls its field hook, then encrypts before supplying PostgreSQL parameters.
   PostgreSQL still owns SQL batching, RETURNING, conflict handling and
   transactions. A failed statement writes no partial rows, but completed
   crypto calls are not rolled back. Django still holds the full statement's
   values; pass `batch_size` to `bulk_create` when you need to limit that
-  buffering. This does not add support for non-null `update`, `bulk_update`,
-  expressions, or raw fixture writes.
+  buffering. Multi-row bulk inserts can group compatible encrypted columns.
+  A single-row INSERT (including `save()` or one-item `bulk_create`) keeps
+  Django's per-field preparation boundary and scalar crypto. This does not add
+  support for non-null `update`, `bulk_update`, expressions, or raw fixture writes.
 - DCF automatically uses the configured routes' native synchronous batch
   capability. A scalar-only active writer or envelope with no native batch
   reader stays scalar; the standard local backends need not pay the batch
   preparation cost. Vault Transit can reduce provider requests. Installing
   this engine alone does not promise faster local encryption.
+- Direct columns in a single fetched row can share a batch, as can fields
+  across rows within one fetch or a bounded pending window of one bulk INSERT. For cross-field
+  batching, resolve the same trusted native backend instance for the **same
+  configured route identity**, with equal effective batch budgets. Stable
+  backend reuse is explicit: equal aliases, keys or endpoint configuration in
+  separately constructed backend objects do not merge. The planner joins
+  whole per-field groups rather than splitting them at another field's NULL
+  or resolver boundaries; a combined Vault group must also fit one native
+  wire request. In a read chunk, each sharing field must have one actual
+  route and individually batchable values. Mixed historical routes or a
+  scalar-valid oversized value leave that field's prior grouping intact;
+  other fields may still share. Scalar-valid oversized writes stay
+  independent. Distinct envelope policies and purposes still encode
+  and authenticate their own context for every cell; blind-index verification
+  is independent as well. Keep backend and resolver configuration stable within
+  an operation; no request or authorization state is shared across unrelated
+  query evaluations.
 - ORM groups take at most 128 items and 8 MiB of input and bounded output,
   or less when the envelope or provider is stricter. Reads also cap buffered
   rows by the actual Django fetch boundary and requested iterator chunk size,

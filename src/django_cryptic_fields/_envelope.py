@@ -66,6 +66,10 @@ class _BatchItemBound(Protocol):
     def __call__(self, length: int, index: int, *, encrypt: bool) -> int | None: ...
 
 
+class _BatchGroupFits(Protocol):
+    def __call__(self, lengths: tuple[int, ...], *, encrypt: bool) -> bool: ...
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class _Binding:
     route: RouteIdentity
@@ -76,6 +80,7 @@ class _Binding:
     ciphertext_size: Callable[[int], int] | None = None
     check_batch: _BatchPreflight | None = None
     batch_item_bound: _BatchItemBound | None = None
+    batch_group_fits: _BatchGroupFits | None = None
 
 
 def _bind(
@@ -116,6 +121,7 @@ def _bind(
                 backend._preflight_envelope_ciphertext,
                 check_batch=backend._preflight_envelope_batch,
                 batch_item_bound=backend._envelope_batch_item_bound,
+                batch_group_fits=backend._envelope_batch_group_fits,
             )
     if route.suite is EnvelopeSuite.XCHACHA20_POLY1305:
         from .xchacha import XChaCha20Poly1305Backend
@@ -453,7 +459,13 @@ class EnvelopeBackend:
         return any(self._registry._has_native_sync_batch(alias) for alias in self._bindings)
 
     def _batch_item_cost(
-        self, value: bytes, index: int, *, encrypt: bool, storage_prefix_bytes: int
+        self,
+        value: bytes,
+        index: int,
+        *,
+        encrypt: bool,
+        storage_prefix_bytes: int,
+        prepared_read: _Item | None = None,
     ) -> tuple[int, int] | None:
         """Local ORM admission: input bytes and upper bound on result bytes.
 
@@ -472,7 +484,9 @@ class EnvelopeBackend:
             output = sized_output or self._limits.max_token_bytes
             native_size = binding.inner_prefix_size + len(value)
         else:
-            item = self._prepare(value, encrypt=False)
+            item = (
+                prepared_read if prepared_read is not None else self._prepare(value, encrypt=False)
+            )
             binding = item.binding
             native_size = len(item.value)
             # All shipped local routes with known ciphertext sizing expand
