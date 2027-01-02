@@ -3,15 +3,16 @@ from typing import assert_type
 
 from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
+from django.db.models import Model, QuerySet
 
 from django_cryptic_fields import (
     AESGCMBackend,
     AsyncBatchCryptoBackend,
     AsyncCryptoBackend,
     BackendRegistry,
+    BatchCryptoBackend,
     BlindIndexKeyring,
     BlindIndexNormalization,
-    BatchCryptoBackend,
     CryptoBackend,
     EncryptedBigIntegerField,
     EncryptedBinaryField,
@@ -38,8 +39,9 @@ from django_cryptic_fields import (
     RSAOAEPBackend,
     RSAOAEPEncryptor,
     XChaCha20Poly1305Backend,
+    abulk_update_encrypted,
+    bulk_update_encrypted,
 )
-from django.db.models import QuerySet
 from django_cryptic_fields.blind_indexes import BlindIndexMatch, find_blind_matches
 from django_cryptic_fields.vault import VaultTransitBackend
 
@@ -215,3 +217,8 @@ def blind_index_contract(queryset: QuerySet, provisioned_key: bytes) -> None:
     ):
         assert_type(match.pk, object)
         assert_type(match.value, str)
+
+
+async def encrypted_bulk_update_contract(queryset: QuerySet, rows: list[Model]) -> None:
+    assert_type(bulk_update_encrypted(queryset, rows, ["memo"], batch_size=25), int)
+    assert_type(await abulk_update_encrypted(queryset, rows, ["memo"]), int)

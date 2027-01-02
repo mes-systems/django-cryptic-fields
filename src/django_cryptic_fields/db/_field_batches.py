@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, TypeVar, cast
 
@@ -479,8 +479,12 @@ def insert_groups(
 
 def encrypt_across_groups(
     groups: Iterable[tuple[_Target, dict[_Position, _Cell]]],
+    *,
+    before_dispatch: Callable[[], None] | None = None,
 ) -> Iterator[tuple[_Position, bytes]]:
     for group in _merge_groups(groups, encrypt=True):
+        if before_dispatch is not None:
+            before_dispatch()
         yield from _run_group(group, encrypt=True)
 
 

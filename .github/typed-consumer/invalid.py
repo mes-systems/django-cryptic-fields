@@ -46,3 +46,9 @@ def reject_index_key() -> None:
 
 def reject_index_normalization() -> None:
     EncryptedTextField(policy="billing", purpose="invoice.search", blind_index="unsupported")
+
+
+def reject_bulk_update_input() -> None:
+    from django_cryptic_fields import bulk_update_encrypted
+
+    bulk_update_encrypted(None, (), ["memo"])

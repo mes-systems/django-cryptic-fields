@@ -126,7 +126,8 @@ the default branch matches it.
   or resolver instances in migrations; keep names unchanged across renames.
   See README § **Django text and character fields**.
 - Keep an explicit boundary: only supported per-value model saves and
-  `bulk_create` accept non-null logical values, nullable clear accepts `None`, and `isnull`
+  `bulk_create` and the explicit bulk helper below accept non-null logical values;
+  nullable clear accepts `None`, and `isnull`
   is the supported lookup. Do not use non-null `update`, `bulk_update`, raw
   fixtures, expressions, defaults, or ciphertext equality/order/indexes.
   Do not cast an existing plaintext column to an encrypted field via AlterField;
@@ -149,9 +150,20 @@ the default branch matches it.
   existing groups. Policy, purpose, field codec and blind-index checks remain
   per value. Single-row writes stay scalar. Keep the resolver
   stable per field for a bounded group; batching does not enable expressions,
-  non-null bulk updates, or raw writes. Configure `bulk_create(batch_size=...)`
+  stock bulk updates of non-null encrypted fields, or raw writes. Configure `bulk_create(batch_size=...)`
   separately to bound Django's statement buffering. Do not retry failed native
   batches as scalars. See README § **Opt-in PostgreSQL ORM batches**.
+- For explicit literal updates to existing objects on the DCF PostgreSQL
+  engine use `bulk_update_encrypted(queryset, objects, fields, batch_size=...)`
+  or `abulk_update_encrypted`, not stock `QuerySet.bulk_update()`. Pass a
+  row-authorized, ordinary queryset and loaded or explicitly assigned values.
+  The helper writes bounded field snapshots in one SQL transaction, without
+  model save hooks. Arbitrary expressions and deferred loads are refused;
+  use smaller calls when the staging budget is exceeded. With server-side
+  PostgreSQL binding, use a smaller explicit `batch_size` when the SQL bind
+  limit is refused; DCF must not silently change duplicate-PK behavior.
+  This is not a
+  compare-and-swap or rewrap API. See README § **Explicit encrypted bulk updates**.
 - For opted-in blind text indexes, use a separately provisioned 32-byte HMAC
   keyring and an explicit normalization policy. Keep equality authorization in
   an ordinary row-filtered queryset (no ranking, grouping or distinct-on) and

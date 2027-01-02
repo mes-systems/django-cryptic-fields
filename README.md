@@ -930,6 +930,77 @@ Note.objects.bulk_create([Note(subject="a", body=""), Note(subject="b", body=Non
   envelope still authenticates each value and applies its current policy;
   opting in does not relax PQC, key routing, or blind-index verification.
 
+### Explicit encrypted bulk updates
+
+On the opt-in PostgreSQL engine, use `bulk_update_encrypted` when a set of
+existing model instances already has explicit logical values to write:
+
+```python
+from django_cryptic_fields import bulk_update_encrypted
+
+# `notes` contains existing instances with body/category assigned.
+changed = bulk_update_encrypted(
+    Note.objects.filter(owner_id=owner_id),
+    notes,
+    ["body", "category"],
+    batch_size=100,
+)
+```
+
+The caller's row filter and the object PKs both restrict affected rows. An
+explicit `.using(alias)` wins; otherwise the helper pins Django's write
+router once. The result is the sum of affected rows over the SQL batches.
+Duplicate PKs in the same SQL batch use their first values; a later SQL
+batch can update that PK again. Like Django's `bulk_update`, this does not
+call model `save()`, field `pre_save()`, or save signals. It does not fetch
+missing values, mutate objects, or update model state. The async helper
+`abulk_update_encrypted` uses the same synchronous ORM in a Django worker
+thread, not native async Vault HTTP.
+
+Use a stock, ordinary model `QuerySet` over a single concrete table. Pass an
+already-authorized row filter using stock lookups and literal operands. The
+helper snapshots those operands before calling the router or provider, but
+is not a SQL firewall for application model code. Slices,
+projections, annotations, distinct/grouped queries, `.extra()`, `RawSQL` and
+subquery predicates, `FilteredRelation`, locks, combined queries, custom or
+composite PKs, and multi-table inheritance are refused.
+Only local non-key, non-generated, non-relation fields are admitted. At
+least one must be a built-in DCF field; ordinary fields accept scalar
+literals or bounded plain Django JSON without a custom encoder. Aware datetime
+and time literals require standard immutable timezone or ZoneInfo objects. Assign an
+explicit value first if the field was deferred. Encrypted binary receives
+every byte input as **plaintext**, even if it looks like a token. Nullable
+`None` is SQL NULL. `F`, `CASE`, `Value`, and other supplied expressions
+cannot cross this boundary. Stock `QuerySet.update` and `bulk_update` still
+reject non-null encrypted assignments: their public SQL expression shapes
+do not prove where an input came from.
+
+The helper validates and snapshots typed DCF values before sending them to
+compatible native batches or scalar providers. It does not replay a failed
+provider batch. Provider groups are bounded independently of Django's SQL
+`batch_size` and are not separate transactions. A call stages up to 65,536
+field cells and up to 64 MiB each of input data and encrypted output; this
+is not an RSS bound, and `batch_size` limits SQL batches, not total staging.
+Use smaller calls for larger sets. With PostgreSQL server-side parameter
+binding (or an explicit custom cursor factory), the helper also checks a
+conservative SQL limit of 65,535 bind parameters including its row scope.
+Use a smaller `batch_size` if it is exceeded; it will not silently change
+SQL batch boundaries. Custom ordinary-field placeholders are refused in this
+mode. Generated SQL binds only ciphertext or
+NULL for encrypted fields. Disable Django SQL debug logging for this helper,
+which refuses to run with a debug cursor. Configure the resolver and PQC
+settings before starting. The helper checks those settings before each
+provider group and SQL batch; keep the resolver’s returned bindings stable
+through the call as well.
+
+All SQL batches run in one transaction. If a batch fails, earlier SQL rolls
+back, but completed crypto calls cannot be undone. Database errors preserve
+standard Django types without details that may contain row values. Crypto runs before the
+helper opens its transaction; a caller-owned outer transaction can already
+hold locks. This operation is not compare-and-swap and does not check the
+old ciphertext before replacing a value. Use the migration engine, not
+this helper, for rewrap or race-safe key migration.
+
 ### Opt-in blind equality for text fields
 
 `EncryptedTextField`, `EncryptedCharField`, `EncryptedEmailField` and

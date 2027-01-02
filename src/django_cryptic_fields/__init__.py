@@ -36,6 +36,7 @@ from .rsa import (
 from .xchacha import XChaCha20Poly1305Backend
 
 if TYPE_CHECKING:
+    from .bulk_update import abulk_update_encrypted, bulk_update_encrypted
     from .fields import (
         EncryptedBigIntegerField,
         EncryptedBinaryField,
@@ -92,6 +93,8 @@ __all__ = [
     "RetryableTransportError",
     "RouteIdentity",
     "XChaCha20Poly1305Backend",
+    "abulk_update_encrypted",
+    "bulk_update_encrypted",
 ]
 
 
@@ -100,4 +103,8 @@ def __getattr__(name: str):
         from . import fields
 
         return getattr(fields, name)
+    if name in {"abulk_update_encrypted", "bulk_update_encrypted"}:
+        from . import bulk_update
+
+        return getattr(bulk_update, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
