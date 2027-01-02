@@ -1,0 +1,61 @@
+name: Django fields PostgreSQL
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  postgresql:
+    name: PostgreSQL / Python ${{ matrix.python }} / Django ${{ matrix.django }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {python: '3.10', django: '==5.2'}
+          - {python: '3.13', django: '>=6.0,<6.1'}
+          - {python: '3.15', django: '>=6.1.3,<6.2'}
+    services:
+      postgres:
+        # Docker Official Image postgres:17.12-bookworm.
+        image: postgres:17.12-bookworm@sha256:b05ed042e6779f57c6a9b67eb475035c254a7ac8b6dfb1280491aa5bd83da3b8
+        env:
+          POSTGRES_DB: dcf_fields_ci
+          POSTGRES_USER: dcf_fields_ci
+          POSTGRES_PASSWORD: temporary-dcf-ci-only
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U dcf_fields_ci -d dcf_fields_ci"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Require ORM behavior on disposable PostgreSQL from installed wheel
+        env:
+          DJANGO_RANGE: ${{ matrix.django }}
+          DCF_TEST_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          set -eu
+          py="$RUNNER_TEMP/dcf-fields-installed/bin/python"
+          wheels="$RUNNER_TEMP/dcf-fields-wheels"
+          python -m pip wheel --no-deps --wheel-dir "$wheels" .
+          python -m venv "$RUNNER_TEMP/dcf-fields-installed"
+          set -- "$wheels/"*.whl
+          test "$#" -eq 1
+          test -f "$1"
+          "$py" -m pip install --only-binary=cryptography,psycopg-binary \
+            "$1" "Django$DJANGO_RANGE" 'psycopg[binary]>=3.3.11,<4'
+          "$py" -m pip check
+          timeout --kill-after=5s 90s "$py" -I tests/test_django_fields.py postgresql

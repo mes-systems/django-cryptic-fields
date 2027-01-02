@@ -10,6 +10,8 @@ from django_cryptic_fields import (
     BackendRegistry,
     BatchCryptoBackend,
     CryptoBackend,
+    EncryptedCharField,
+    EncryptedTextField,
     EnvelopeBackend,
     EnvelopeLimits,
     EnvelopeSuite,
@@ -106,3 +108,14 @@ async def asymmetric_contract(rsa_key: RSAPrivateKey, pq_key: MLKEM1024PrivateKe
     assert_type(short_writer.encrypt(b"data"), bytes)
     assert_type(await jwe_writer.aencrypt(b"data"), bytes)
     assert_type(await hpke_writer.aencrypt(b"data"), bytes)
+
+
+def field_contract() -> None:
+    assert_type(
+        EncryptedTextField(policy="billing", purpose="invoice.memo", null=True),
+        EncryptedTextField,
+    )
+    assert_type(
+        EncryptedCharField(policy="billing", purpose="invoice.reference", max_length=80),
+        EncryptedCharField,
+    )
