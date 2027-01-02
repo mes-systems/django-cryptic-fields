@@ -1,0 +1,23 @@
+{
+  "base_only_installed_tests_passed": 60,
+  "base_only_smoke": true,
+  "base_package_files_byte_identical_to_measured": 59,
+  "base_wheel_sdist_exclude_research": true,
+  "cargo_clippy_deny_warnings": true,
+  "cargo_fmt": true,
+  "comparison_groups": 55,
+  "measurement_source_note": "Measured prior to formatter-only source cleanup and correcting invalid-output-count diagnostic to all affected indices. Successful measurement path unchanged; delta permits reverse reconstruction of exact originally measured source. Final release wheel rebuilt and verified, not retimed.",
+  "native_contract_tests_passed": 12,
+  "native_final_wheel_sha256": "ef6ab8c9c34af00db6dd6ff5587e288b572a9d9ca4b3dc5d05d21057718e3bd3",
+  "native_installed_extension_sha256": "565c74e50bea48a1534e817c8dbfc02b7aec7143741eb96e7d3b7e4a0d90f145",
+  "pinned_base_no_build_isolation_witness": {
+    "archive_sha256": "1e2d04f8e48a8d255c742e6af9aba33a2236f693cd8dabe6660857f03f49916d",
+    "note": "Exact package code bytes verified; the independently built wheel archive has its own hash. No timing rerun for this reproduction-only documentation fix.",
+    "original_measured_archive_sha256": "9feb68c3c03791e30acfdb6a3ada5d172a6ccada20c1eae7b3cd303731f1408a",
+    "package_files_equal_to_original_measured_wheel": 59,
+    "setuptools": "84.2.1"
+  },
+  "process_cases": 162,
+  "ruff_e_f_check": true,
+  "ruff_format": true
+}
