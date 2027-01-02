@@ -11,8 +11,8 @@ Choose a named backend for synchronous or asynchronous byte operations:
 local Fernet or AES-256-GCM, local XChaCha20-Poly1305 (the `xchacha` extra),
 local classical RSA or ML-KEM-1024 HPKE, or Vault Transit (the `vault` extra).
 An explicit envelope adapter adds an authenticated storage format and logical
-key routing. The first Django field API provides encrypted text and character
-columns; blind indexes, other typed fields and operational migration tools are
+key routing. The Django field API provides encrypted text, email/URL, binary,
+JSON and numeric columns; blind indexes and operational migration tools are
 not included yet.
 
 ## Choosing an encryption backend (post-quantum guidance)
@@ -192,7 +192,7 @@ Django 5.2 (Python 3.10–3.14, requiring 5.2.8+ on 3.14), Django 6.0
 (3.12–3.14), and Django 6.1 (3.12–3.15, requiring 6.1.3+ on 3.15).
 Python 3.10 is a legacy compatibility check, not an upstream security
 maintenance promise. These checks cover installation, the bytes API and
-text-field ORM behavior.
+typed-field ORM behavior.
 A separate installed-wheel PostgreSQL integration gate exercises real database
 connections. They do not establish support for all databases, Vault versions,
 or production configuration. See
@@ -691,9 +691,107 @@ string, including empty or ciphertext-looking strings, is encrypted.
 empty string, tampered ciphertext, or a backend failure. Standard nullable
 Django form fields may normalize blank form input to `None`; direct ORM writes
 retain the distinction. The default field forms preserve whitespace and redact
-rejected input from the standard validators' `value` error metadata. Custom
+rejected input from the standard validators' error metadata (including numeric
+range `show_value`; safe length/limit counts remain). Custom
 form classes, validators, messages, templates and application diagnostics are
 responsible for protecting plaintext; never log bound secret form data.
+
+### Additional typed fields
+
+All fields use the same explicit `policy`, `purpose`, resolver, binary
+storage, authenticated envelope, and fail-closed ORM boundaries. A field's
+logical data type is independent of its database column's binary type. Use
+native Python values when assigning model attributes, not their serialized
+strings or ciphertext. Exact types and configured limits are checked before
+writing and again after authenticated decoding.
+
+| Field | Logical type and limits |
+| --- | --- |
+| `EncryptedBinaryField` | `bytes`, optional positive `max_length` in bytes. Empty bytes are encrypted; no implicit base64/text/bytearray conversion. Non-editable by default; an application must provide an appropriate form for editable binary data. |
+| `EncryptedEmailField` | `str`, positive `max_length` (default 254); Django email syntax validation for nonempty values, no identity normalization or network lookups. |
+| `EncryptedURLField` | `str`, positive `max_length` (default 200); Django URL syntax validation for nonempty values, no implicit scheme or URL rewriting. |
+| `EncryptedJSONField` | Exact Python JSON-compatible types (dict with string keys, list, str, int, finite float, bool; nested `None`). No custom encoders/decoders or type coercion. |
+| `EncryptedSmallIntegerField` | Exact `int`, signed 16-bit. |
+| `EncryptedIntegerField` | Exact `int`, signed 32-bit. |
+| `EncryptedBigIntegerField` | Exact `int`, signed 64-bit. |
+| `EncryptedFloatField` | Exact finite `float` (IEEE-754 binary64, including signed zero). |
+| `EncryptedDecimalField` | Exact finite `decimal.Decimal`; required positive `max_digits` and nonnegative `decimal_places` not exceeding it. Reject excess precision/scale rather than rounding, preserve sign, coefficient and exponent. |
+
+For example, model fields with a binary payload, structured metadata and an
+exact monetary amount:
+
+```python
+from django.db import models
+
+from django_cryptic_fields import (
+    EncryptedBinaryField,
+    EncryptedDecimalField,
+    EncryptedJSONField,
+)
+
+
+class Payment(models.Model):
+    attachment = EncryptedBinaryField(policy="billing", purpose="payment.attachment", null=True)
+    metadata = EncryptedJSONField(policy="billing", purpose="payment.metadata", null=True)
+    amount = EncryptedDecimalField(
+        policy="billing", purpose="payment.amount", max_digits=18, decimal_places=4
+    )
+```
+
+Validate logical values separately from the independently bounded envelope
+byte size. Integer fields do not accept `bool`. Floats and decimals do not
+accept other numeric types or non-finite values. Decimal precision is checked
+against the exact value's digits and exponent, not the current decimal context;
+values such as `Decimal("1.2300")` preserve trailing zeros, and signed zero
+preserves its sign. Do not silently quantize on migration or update.
+Email and URL fields encrypt empty strings rather than converting them to
+NULL; set `blank`/`null` according to Django's intended form/model behavior.
+Standard numeric forms parse their input to the declared Python type and
+compare Decimal tuples and float bit patterns when detecting changed values;
+direct ORM assignment remains strict. A default numeric or JSON form cannot
+represent blank input in a non-nullable column. Custom forms and validators remain responsible
+for their own behavior and secret-safe diagnostics.
+
+JSON's first profile deliberately reserves top-level `None` for SQL NULL on a
+nullable field; a top-level JSON `null` document is unsupported. Nested JSON
+nulls round-trip normally. Duplicate object members in an authenticated payload,
+non-string keys, custom objects, cyclic containers, non-finite numbers and
+lone Unicode surrogates are refused. Container nesting is limited to 64 levels
+and integer components to 512 decimal digits. Nonempty literal `null` in the
+standard JSON form is refused, rather than silently clearing a SQL column.
+An optional blank form input can represent SQL NULL when the field is nullable
+(and blank). A nonempty number that underflows to zero is refused rather than
+silently changed; normal finite binary64 rounding and signed zero are retained.
+Escaped JSON NULs are valid string content; raw unescaped control characters
+are not. Do not assume a stored
+JSON object can be queried by key or transformed in SQL inside ciphertext.
+
+### Frozen typed payload formats
+
+All these markers live *inside* the existing authenticated envelope payload.
+The text version from D.0 is unchanged; Email and URL reuse it with additional
+logical syntax validation. No new outer suite or backend identifiers are
+introduced. Different typed formats are not interchangeable, even if a
+caller uses the same policy/purpose. The codec version must be readable by
+all consumers before new writes; do not reinterpret existing bytes.
+
+| Marker (bytes) | Payload after marker |
+| --- | --- |
+| `DCF-field:text\x01` | Strict UTF-8 bytes. |
+| `DCF-field:binary\x01` | Original bytes. |
+| `DCF-field:json\x01` | Compact strict UTF-8 JSON document with the above profile limits (object insertion order retained). |
+| `DCF-field:int16\x01`, `DCF-field:int32\x01`, `DCF-field:int64\x01` | Exactly 2, 4 or 8 bytes of signed big-endian two's-complement integer. |
+| `DCF-field:float64\x01` | Exactly 8 bytes of finite big-endian binary64. |
+| `DCF-field:decimal\x01` | Sign byte 0 or 1, signed 8-byte big-endian exponent, then nonempty ASCII coefficient digits (no leading zero unless coefficient is exactly `0`; trailing zeros retained). |
+
+The authenticated codec ID is not a substitute for context separation:
+continue using unique stable policy/purpose pairs and dedicated routes/keys.
+Before changing a field's type or reducing a logical limit, inventory and
+validate existing values, migrate into an explicitly configured typed field,
+and keep the existing ciphertext recoverable. Do not cast an encrypted binary
+column in-place and expect a codec transformation. All size limits include
+the authenticated codec marker; the envelope's independent provider limits
+still apply.
 
 ### ORM boundaries
 
@@ -705,7 +803,7 @@ responsible for protecting plaintext; never log bound secret form data.
 - `QuerySet.update` and `bulk_update` cannot write non-null encrypted values or
   expressions. Explicit nullable clear (`update(body=None)`) is permitted.
   Ordinary reads, `values`/`values_list`, refreshing and deferred field loads
-  decode strings. Django async ORM executes synchronous field hooks in worker
+  decode logical Python values. Django async ORM executes synchronous field hooks in worker
   threads; do not directly load a deferred value from the event loop or assume
   native async Vault requests inside field hooks.
 - Only `isnull` is supported as a lookup. Do not query encrypted ciphertext by
@@ -739,8 +837,8 @@ responsible for protecting plaintext; never log bound secret form data.
   database ciphertext backups and separate recovery material instead.
 
 The installed-wheel PostgreSQL gate uses the local AES envelope and real ORM
-I/O. The existing live Vault TLS job also exercises field writes and reads on
-a disposable SQLite database with strict PQC policy, an approved AES-256
+I/O. The existing live Vault TLS job also exercises `EncryptedTextField` writes
+and reads on a disposable SQLite database with strict PQC policy, an approved AES-256
 Transit key and a rejected AES-128 Transit key (no encryption or DB write
 on refusal). This does not establish a combined PostgreSQL/Vault deployment
 proof, historical Vault version availability, or all provider profiles; verify

@@ -1,3 +1,4 @@
+from decimal import Decimal
 from typing import assert_type
 
 from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey
@@ -10,8 +11,17 @@ from django_cryptic_fields import (
     BackendRegistry,
     BatchCryptoBackend,
     CryptoBackend,
+    EncryptedBigIntegerField,
+    EncryptedBinaryField,
     EncryptedCharField,
+    EncryptedDecimalField,
+    EncryptedEmailField,
+    EncryptedFloatField,
+    EncryptedIntegerField,
+    EncryptedJSONField,
+    EncryptedSmallIntegerField,
     EncryptedTextField,
+    EncryptedURLField,
     EnvelopeBackend,
     EnvelopeLimits,
     EnvelopeSuite,
@@ -118,4 +128,72 @@ def field_contract() -> None:
     assert_type(
         EncryptedCharField(policy="billing", purpose="invoice.reference", max_length=80),
         EncryptedCharField,
+    )
+
+
+def additional_field_contracts() -> None:
+    assert_type(
+        EncryptedBinaryField(policy="billing", purpose="invoice.raw", max_length=80),
+        EncryptedBinaryField,
+    )
+    assert_type(EncryptedEmailField(policy="billing", purpose="invoice.email"), EncryptedEmailField)
+    assert_type(EncryptedURLField(policy="billing", purpose="invoice.url"), EncryptedURLField)
+    assert_type(
+        EncryptedJSONField(policy="billing", purpose="invoice.metadata", null=True),
+        EncryptedJSONField,
+    )
+    assert_type(
+        EncryptedSmallIntegerField(policy="billing", purpose="invoice.small"),
+        EncryptedSmallIntegerField,
+    )
+    assert_type(
+        EncryptedIntegerField(policy="billing", purpose="invoice.number"), EncryptedIntegerField
+    )
+    assert_type(
+        EncryptedBigIntegerField(policy="billing", purpose="invoice.big"), EncryptedBigIntegerField
+    )
+    assert_type(EncryptedFloatField(policy="billing", purpose="invoice.ratio"), EncryptedFloatField)
+    assert_type(
+        EncryptedDecimalField(
+            policy="billing", purpose="invoice.amount", max_digits=18, decimal_places=4
+        ),
+        EncryptedDecimalField,
+    )
+
+
+def field_conversion_contracts() -> None:
+    assert_type(
+        EncryptedBinaryField(policy="billing", purpose="invoice.raw").to_python(b"value"),
+        bytes | None,
+    )
+    assert_type(
+        EncryptedEmailField(policy="billing", purpose="invoice.email").to_python(
+            "test@example.invalid"
+        ),
+        str | None,
+    )
+    assert_type(
+        EncryptedURLField(policy="billing", purpose="invoice.url").to_python(
+            "https://example.invalid"
+        ),
+        str | None,
+    )
+    assert_type(
+        EncryptedSmallIntegerField(policy="billing", purpose="invoice.small").to_python(1),
+        int | None,
+    )
+    assert_type(
+        EncryptedIntegerField(policy="billing", purpose="invoice.number").to_python(1), int | None
+    )
+    assert_type(
+        EncryptedBigIntegerField(policy="billing", purpose="invoice.big").to_python(1), int | None
+    )
+    assert_type(
+        EncryptedFloatField(policy="billing", purpose="invoice.ratio").to_python(1.0), float | None
+    )
+    assert_type(
+        EncryptedDecimalField(
+            policy="billing", purpose="invoice.amount", max_digits=18, decimal_places=4
+        ).to_python(Decimal("1.2300")),
+        Decimal | None,
     )

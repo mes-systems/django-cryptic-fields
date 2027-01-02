@@ -1,6 +1,8 @@
 from django_cryptic_fields import (
     BackendRegistry,
+    EncryptedBinaryField,
     EncryptedCharField,
+    EncryptedDecimalField,
     EncryptedTextField,
     MLKEM1024HPKEEncryptor,
     RSAOAEPEncryptor,
@@ -25,3 +27,13 @@ def reject_field_identity() -> None:
 
 def reject_char_length() -> None:
     EncryptedCharField(policy="billing", purpose="billing.ref", max_length="80")
+
+
+def reject_binary_length() -> None:
+    EncryptedBinaryField(policy="billing", purpose="invoice.raw", max_length="80")
+
+
+def reject_decimal_scale() -> None:
+    EncryptedDecimalField(
+        policy="billing", purpose="invoice.amount", max_digits=18, decimal_places="4"
+    )

@@ -1,21 +1,42 @@
-"""Model fields that store DCF envelopes and expose logical strings."""
+"""Model fields that store DCF envelopes and expose typed logical values."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import json
+import math
+import struct
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 
 from django import forms
 from django.conf import settings
-from django.core import checks
+from django.core import checks, validators
 from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models import NOT_PROVIDED
 from django.db.models.lookups import IsNull
+from django.forms.fields import InvalidJSONInput
 
 from ._envelope import EnvelopeBackend
 from ._envelope_codec import _identifier
+from ._field_codecs import (
+    _JSON_LIMIT,
+    _JSON_V1,
+    _decode_json,
+    _encode_json,
+    _JSONValue,
+    _load_json_form_input,
+)
+from ._numeric_codecs import (
+    decode_decimal,
+    decode_float,
+    decode_integer,
+    encode_decimal,
+    encode_float,
+    encode_integer,
+)
 from .errors import ConfigurationError, InvalidCiphertextError
 
 if TYPE_CHECKING:
@@ -24,7 +45,9 @@ if TYPE_CHECKING:
 # This type/version marker lives *inside* the authenticated envelope payload.
 # Both text field classes use the same format, independent of max_length.
 _TEXT_V1 = b"DCF-field:text\x01"
-_INVALID_STORAGE = "Invalid DCF text field ciphertext."
+_BINARY_V1 = b"DCF-field:binary\x01"
+_MAX_CODEC_BYTES = 16 * 1024 * 1024
+_T = TypeVar("_T")
 _UNSUPPORTED_WRITE = "Use model save or bulk_create to write a DCF encrypted field."
 _BOOLEAN_OPTIONS = ("primary_key", "unique", "db_index", "serialize")
 _ABSENT_OPTIONS = ("choices", "unique_for_date", "unique_for_month", "unique_for_year")
@@ -99,44 +122,163 @@ def _decode_text(payload: bytes) -> str:
             return payload[len(_TEXT_V1) :].decode("utf-8")
         except UnicodeDecodeError:
             pass
-    raise InvalidCiphertextError(_INVALID_STORAGE)
+    raise ValueError("Invalid DCF text field ciphertext.")
 
 
 @dataclass(frozen=True, slots=True, repr=False, eq=False)
 class _FieldWrite:
     """Distinguish model preparation from SQL expressions and bulk updates."""
 
-    field: _EncryptedStringField
+    field: _EncryptedField[Any]
     value: object
 
 
-class _EncryptedStringFormField(forms.CharField):
+def _without_form_input(exc: ValidationError) -> list[ValidationError]:
+    # Django's built-in validators retain rejected input in params and args.
+    # Preserve safe length counts and formatting by building fresh errors.
+    errors = []
+    for error in exc.error_list:
+        params = dict(error.params or {})
+        if "value" in params:
+            params["value"] = "[redacted]"
+        if "show_value" in params and error.code not in ("min_length", "max_length"):
+            params["show_value"] = "[redacted]"
+        errors.append(ValidationError(error.message, code=error.code, params=params or None))
+    return errors
+
+
+class _RedactedFormField(forms.Field):
+    def clean(self, value: Any) -> Any:
+        try:
+            return super().clean(value)
+        except ValidationError as exc:
+            errors = _without_form_input(exc)
+        raise ValidationError(errors)
+
     def run_validators(self, value: Any) -> None:
         try:
             super().run_validators(value)
         except ValidationError as exc:
-            # Django's length and NUL validators retain rejected input in
-            # params and in the exception args. Build fresh errors rather than
-            # just changing params; keep safe length counts and formatting.
-            errors = [
-                ValidationError(
-                    error.message,
-                    code=error.code,
-                    params={**error.params, "value": "[redacted]"},
-                )
-                if error.params and "value" in error.params
-                else error
-                for error in exc.error_list
-            ]
+            errors = _without_form_input(exc)
         else:
             return
         raise ValidationError(errors)
 
 
-class _EncryptedStringField(models.Field):
+class _EncryptedStringFormField(_RedactedFormField, forms.CharField):
+    pass
+
+
+class _EncryptedAddressFormField(_EncryptedStringFormField):
+    def to_python(self, value: object) -> str | None:
+        if value is not None and type(value) is not str:
+            raise ValidationError("DCF encrypted text requires a string.", code="invalid")
+        return super().to_python(value)
+
+
+class _EncryptedJSONFormField(_RedactedFormField):
+    # JSON's escaped NUL is a valid logical value, including at the root.
+    # CharField's automatic NUL validator would incorrectly reject it after
+    # decoding; the strict JSON parser already refuses literal control bytes.
+    default_error_messages = forms.JSONField.default_error_messages
+    widget = forms.Textarea
+    empty_values = (None,)
+
+    def to_python(self, value: object) -> _JSONValue:
+        if value is None:
+            return None
+        try:
+            if self.disabled:
+                _encode_json(value, _JSON_LIMIT)
+                return cast(_JSONValue, value)
+            if type(value) is str:
+                if not value:
+                    return None
+                return _load_json_form_input(value)
+        except ValueError:
+            pass
+        raise ValidationError(self.error_messages["invalid"], code="invalid")
+
+    def bound_data(self, data: Any, initial: Any) -> Any:
+        if self.disabled:
+            return initial
+        try:
+            return self.to_python(data)
+        except ValidationError:
+            return InvalidJSONInput(data)
+
+    def prepare_value(self, value: Any) -> Any:
+        # Blank HTML input is SQL NULL, not a JSON null literal.
+        if value is None:
+            return ""
+        if isinstance(value, InvalidJSONInput):
+            return value
+        return _encode_json(value, _JSON_LIMIT)[len(_JSON_V1) :].decode("utf-8")
+
+    def has_changed(self, initial: Any, data: Any) -> bool:
+        if self.disabled:
+            return False
+        try:
+            current = self.to_python(data)
+
+            # Ignore object key order, as Django JSONField does, but retain
+            # distinctions between bool/int/float and signed floating zero.
+            def comparison(value: _JSONValue) -> str:
+                return json.dumps(
+                    value,
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                )
+
+            return comparison(initial) != comparison(current)
+        except (ValidationError, TypeError, ValueError, RecursionError):
+            return True
+
+
+class _EncryptedIntegerFormField(_RedactedFormField, forms.IntegerField):
+    pass
+
+
+class _EncryptedFloatFormField(_RedactedFormField, forms.FloatField):
+    def has_changed(self, initial: Any, data: Any) -> bool:
+        if self.disabled:
+            return False
+        try:
+            current = self.to_python(data)
+        except ValidationError:
+            return True
+        if type(current) is float:
+            if not math.isfinite(current):
+                return True
+            if type(initial) is float:
+                return struct.pack(">d", initial) != struct.pack(">d", current)
+        return super().has_changed(initial, data)
+
+
+class _EncryptedDecimalFormField(_RedactedFormField, forms.DecimalField):
+    def has_changed(self, initial: Any, data: Any) -> bool:
+        if self.disabled:
+            return False
+        try:
+            current = self.to_python(data)
+        except ValidationError:
+            return True
+        if type(current) is Decimal:
+            if not current.is_finite():
+                return True
+            if type(initial) is Decimal:
+                return initial.as_tuple() != current.as_tuple()
+        return super().has_changed(initial, data)
+
+
+class _EncryptedField(models.Field, Generic[_T]):
     empty_strings_allowed = False
+    _allows_length = False
     _requires_length = False
-    _widget: type[forms.Widget] = forms.TextInput
+    _form_class: ClassVar[type[forms.Field]] = forms.CharField
+    _invalid_storage = "Invalid DCF encrypted field ciphertext."
 
     def __init__(
         self,
@@ -175,6 +317,8 @@ class _EncryptedStringField(models.Field):
         )
 
     def _check_max_length(self, max_length: int | None) -> None:
+        if max_length is not None and not self._allows_length:
+            raise ConfigurationError("This DCF encrypted field does not support max_length.")
         if (max_length is None and self._requires_length) or (
             max_length is not None and (type(max_length) is not int or max_length <= 0)
         ):
@@ -205,7 +349,7 @@ class _EncryptedStringField(models.Field):
             for other_model in model._meta.apps.get_models():
                 for field in other_model._meta.local_concrete_fields:
                     if (
-                        isinstance(field, _EncryptedStringField)
+                        isinstance(field, _EncryptedField)
                         and field is not self
                         and (field.policy, field.purpose) == (self.policy, self.purpose)
                     ):
@@ -227,7 +371,7 @@ class _EncryptedStringField(models.Field):
         kwargs.update(policy=self.policy, purpose=self.purpose)
         return name, path, args, kwargs
 
-    def get_default(self) -> str | None:
+    def get_default(self) -> _T | None:
         # Reject a default added after construction before Django invokes it.
         self._check_configuration()
         return super().get_default()
@@ -246,32 +390,45 @@ class _EncryptedStringField(models.Field):
     def get_transform(self, lookup_name: str) -> None:
         return None
 
-    def to_python(self, value: object) -> str | None:
-        # Model/forms validation must not coerce bytes, expressions, or
-        # arbitrary objects into a string that would become a secret value.
-        if value is None or type(value) is str:
-            return value
-        raise ValidationError("DCF encrypted text requires a string.", code="invalid")
+    def _prepare_plaintext(self, value: object) -> _T:
+        raise NotImplementedError
 
-    def validate(self, value: object, model_instance: models.Model) -> None:
-        super().validate(value, model_instance)
-        if type(value) is str and self.max_length is not None and len(value) > self.max_length:
-            raise ValidationError("DCF encrypted text exceeds max_length.", code="max_length")
+    def _encode_payload(self, value: _T, limit: int) -> bytes:
+        raise NotImplementedError
+
+    def _decode_payload(self, payload: bytes) -> _T:
+        raise NotImplementedError
+
+    def to_python(self, value: object) -> _T | None:
+        if value is None:
+            return None
+        try:
+            plaintext = self._prepare_plaintext(value)
+            self._encode_payload(plaintext, _MAX_CODEC_BYTES)
+            return plaintext
+        except (TypeError, ValueError):
+            pass
+        raise ValidationError("Invalid DCF encrypted field value.", code="invalid")
+
+    def _form_options(self) -> dict[str, Any]:
+        return {}
 
     def formfield(
         self,
         form_class: type[forms.Field] | None = None,
         choices_form_class: type[forms.Field] | None = None,
         **kwargs: Any,
-    ) -> forms.Field:
-        # Preserve whitespace: stripping silently changes secrets.
-        defaults = {"max_length": self.max_length, "strip": False, "widget": self._widget, **kwargs}
-        if self.null:
-            defaults.setdefault("empty_value", None)
+    ) -> forms.Field | None:
+        defaults = self._form_options()
+        # A blank numeric/JSON form yields None. Without an explicit custom
+        # form or required override, do not accept it for a nonnullable model
+        # field, which has no implicit default to fill in the gap.
+        if form_class is None:
+            defaults["required"] = not self.blank or not self.null
         return super().formfield(
-            _EncryptedStringFormField if form_class is None else form_class,
+            self._form_class if form_class is None else form_class,
             choices_form_class,
-            **defaults,
+            **{**defaults, **kwargs},
         )
 
     def pre_save(self, model_instance: models.Model, add: bool) -> _FieldWrite:
@@ -295,28 +452,26 @@ class _EncryptedStringField(models.Field):
         _require_storage(connection)
         self._check_configuration()
         if type(value) is _FieldWrite and value.field is self:
-            text = value.value
-            if type(text) is str:
-                if self.max_length is not None and len(text) > self.max_length:
-                    raise ValueError("DCF encrypted text exceeds max_length.")
-                envelope = _resolve_envelope(self.policy, self.purpose)
-                payload = _text_payload(text, envelope._limits.max_plaintext_bytes)
-                # Both supported Django adapters bind bytes as binary values.
-                return envelope.encrypt(payload)
-            return self.get_prep_value(text)
+            if value.value is None:
+                return self.get_prep_value(None)
+            plaintext = self._prepare_plaintext(value.value)
+            envelope = _resolve_envelope(self.policy, self.purpose)
+            payload = self._encode_payload(plaintext, envelope._limits.max_plaintext_bytes)
+            # Both supported Django adapters bind bytes as binary values.
+            return envelope.encrypt(payload)
         # Bare NULL is allowed for nullable QuerySet.update and AddField. No
         # other bare value or SQL expression can cross this write boundary.
         return self.get_prep_value(value)
 
     def from_db_value(
         self, value: object, expression: object, connection: BaseDatabaseWrapper
-    ) -> str | None:
+    ) -> _T | None:
         if value is None:
             # Outer joins can return SQL NULL even for a non-nullable column.
             return None
         _require_storage(connection)
         if type(value) is not bytes and type(value) is not memoryview:
-            raise InvalidCiphertextError(_INVALID_STORAGE)
+            raise InvalidCiphertextError(self._invalid_storage)
         envelope = _resolve_envelope(self.policy, self.purpose)
         if type(value) is memoryview:
             if (
@@ -325,15 +480,87 @@ class _EncryptedStringField(models.Field):
                 or not value.c_contiguous
                 or value.nbytes > envelope._limits.max_token_bytes
             ):
-                raise InvalidCiphertextError(_INVALID_STORAGE)
+                raise InvalidCiphertextError(self._invalid_storage)
             value = value.tobytes()
-        text = _decode_text(envelope.decrypt(value))
-        if self.max_length is not None and len(text) > self.max_length:
-            raise InvalidCiphertextError(_INVALID_STORAGE)
-        return text
+        payload = envelope.decrypt(value)
+        try:
+            return self._prepare_plaintext(self._decode_payload(payload))
+        except (TypeError, ValueError):
+            pass
+        raise InvalidCiphertextError(self._invalid_storage)
 
     def value_to_string(self, obj: models.Model) -> str:
         raise TypeError("DCF encrypted fields cannot be serialized as Django fixture values.")
+
+
+class _EncryptedStringField(_EncryptedField[str]):
+    _allows_length = True
+    _form_class = _EncryptedStringFormField
+    _invalid_storage = "Invalid DCF text field ciphertext."
+    _widget: type[forms.Widget] = forms.TextInput
+    _syntax_validator: ClassVar[Callable[[str], None] | None] = None
+
+    def to_python(self, value: object) -> str | None:
+        # Preserve text's model-level validation contract.
+        if value is None or type(value) is str:
+            return value
+        raise ValidationError("DCF encrypted text requires a string.", code="invalid")
+
+    def _validate_text(self, value: str) -> None:
+        if self.max_length is not None and len(value) > self.max_length:
+            raise ValidationError("DCF encrypted text exceeds max_length.", code="max_length")
+        validator = self._syntax_validator
+        # Keep the empty ciphertext distinct from SQL NULL even if blank
+        # validation changes; Django validates blank at the model/form layer.
+        if validator is not None and value:
+            try:
+                validator(value)
+            except ValidationError:
+                pass
+            else:
+                return
+            raise ValidationError("Invalid DCF encrypted text value.", code="invalid")
+
+    def validate(self, value: object, model_instance: models.Model) -> None:
+        super().validate(value, model_instance)
+        if type(value) is str:
+            self._validate_text(value)
+
+    def _prepare_plaintext(self, value: object) -> str:
+        if type(value) is not str:
+            raise TypeError(_UNSUPPORTED_WRITE)
+        try:
+            self._validate_text(value)
+        except ValidationError as exc:
+            message = exc.message
+        else:
+            return value
+        raise ValueError(message)
+
+    def _encode_payload(self, value: str, limit: int) -> bytes:
+        return _text_payload(value, limit)
+
+    def _decode_payload(self, payload: bytes) -> str:
+        return _decode_text(payload)
+
+    def formfield(
+        self,
+        form_class: type[forms.Field] | None = None,
+        choices_form_class: type[forms.Field] | None = None,
+        **kwargs: Any,
+    ) -> forms.Field:
+        # Preserve whitespace: stripping silently changes secrets.
+        defaults = {"max_length": self.max_length, "strip": False, "widget": self._widget, **kwargs}
+        if self.null:
+            defaults.setdefault("empty_value", None)
+        if self._syntax_validator is not None:
+            defaults["validators"] = [self._syntax_validator, *defaults.get("validators", ())]
+        return models.Field.formfield(
+            self,
+            self._form_class if form_class is None else form_class,
+            choices_form_class,
+            **defaults,
+        )
 
 
 class EncryptedTextField(_EncryptedStringField):
@@ -360,3 +587,244 @@ class EncryptedCharField(_EncryptedStringField):
         super().__init__(
             verbose_name, name, policy=policy, purpose=purpose, max_length=max_length, **kwargs
         )
+
+
+class EncryptedEmailField(_EncryptedStringField):
+    """Django-validated email text without normalization or equality lookup."""
+
+    _widget = forms.EmailInput
+    _form_class = _EncryptedAddressFormField
+    _requires_length = True
+    _syntax_validator = validators.validate_email
+
+    def __init__(
+        self,
+        verbose_name: str | None = None,
+        name: str | None = None,
+        *,
+        policy: str,
+        purpose: str,
+        max_length: int = 254,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(
+            verbose_name, name, policy=policy, purpose=purpose, max_length=max_length, **kwargs
+        )
+
+
+class EncryptedURLField(_EncryptedStringField):
+    """Django-validated URL text without scheme insertion or normalization."""
+
+    _widget = forms.URLInput
+    _form_class = _EncryptedAddressFormField
+    _requires_length = True
+    _syntax_validator = validators.URLValidator()
+
+    def __init__(
+        self,
+        verbose_name: str | None = None,
+        name: str | None = None,
+        *,
+        policy: str,
+        purpose: str,
+        max_length: int = 200,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(
+            verbose_name, name, policy=policy, purpose=purpose, max_length=max_length, **kwargs
+        )
+
+
+class EncryptedBinaryField(_EncryptedField[bytes]):
+    """Exact bytes, including empty bytes, with optional byte-count max_length."""
+
+    _allows_length = True
+
+    def __init__(
+        self,
+        verbose_name: str | None = None,
+        name: str | None = None,
+        *,
+        policy: str,
+        purpose: str,
+        max_length: int | None = None,
+        editable: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(
+            verbose_name,
+            name,
+            policy=policy,
+            purpose=purpose,
+            max_length=max_length,
+            editable=editable,
+            **kwargs,
+        )
+
+    def deconstruct(self) -> tuple[str | None, str, list[Any], dict[str, Any]]:
+        name, path, args, kwargs = super().deconstruct()
+        # The base Django Field default is editable=True; ours is False.
+        if self.editable:
+            kwargs["editable"] = True
+        else:
+            kwargs.pop("editable", None)
+        return name, path, args, kwargs
+
+    def formfield(
+        self,
+        form_class: type[forms.Field] | None = None,
+        choices_form_class: type[forms.Field] | None = None,
+        **kwargs: Any,
+    ) -> forms.Field | None:
+        if form_class is None:
+            return None
+        return super().formfield(form_class, choices_form_class, **kwargs)
+
+    def _prepare_plaintext(self, value: object) -> bytes:
+        if type(value) is not bytes:
+            raise TypeError("DCF encrypted binary requires bytes.")
+        if self.max_length is not None and len(value) > self.max_length:
+            raise ValueError("DCF encrypted binary exceeds max_length.")
+        return value
+
+    def _encode_payload(self, value: bytes, limit: int) -> bytes:
+        if len(_BINARY_V1) + len(value) > limit:
+            raise ValueError("Binary exceeds DCF field byte limit.")
+        return _BINARY_V1 + value
+
+    def _decode_payload(self, payload: bytes) -> bytes:
+        if not payload.startswith(_BINARY_V1):
+            raise ValueError("Invalid DCF encrypted binary payload.")
+        return payload[len(_BINARY_V1) :]
+
+
+class EncryptedJSONField(_EncryptedField[_JSONValue]):
+    """Strict JSON values; top-level None is reserved for nullable SQL NULL."""
+
+    empty_values = (None,)
+    _form_class = _EncryptedJSONFormField
+
+    def _prepare_plaintext(self, value: object) -> _JSONValue:
+        if type(value) not in (str, bool, int, float, list, dict):
+            raise TypeError("DCF encrypted JSON requires a JSON value.")
+        return cast(_JSONValue, value)
+
+    def _encode_payload(self, value: _JSONValue, limit: int) -> bytes:
+        return _encode_json(value, limit)
+
+    def _decode_payload(self, payload: bytes) -> _JSONValue:
+        return _decode_json(payload)
+
+
+class _EncryptedIntegerField(_EncryptedField[int]):
+    _form_class = _EncryptedIntegerFormField
+    _width: int
+
+    def _form_options(self) -> dict[str, Any]:
+        bound = 1 << (self._width - 1)
+        return {"min_value": -bound, "max_value": bound - 1}
+
+    def _prepare_plaintext(self, value: object) -> int:
+        if type(value) is not int:
+            raise TypeError("DCF encrypted integer requires an int.")
+        return value
+
+    def _encode_payload(self, value: int, limit: int) -> bytes:
+        return encode_integer(value, self._width, limit)
+
+    def _decode_payload(self, payload: bytes) -> int:
+        return decode_integer(payload, self._width)
+
+
+class EncryptedSmallIntegerField(_EncryptedIntegerField):
+    """Signed 16-bit integer, excluding bool."""
+
+    _width = 16
+
+
+class EncryptedIntegerField(_EncryptedIntegerField):
+    """Signed 32-bit integer, excluding bool."""
+
+    _width = 32
+
+
+class EncryptedBigIntegerField(_EncryptedIntegerField):
+    """Signed 64-bit integer, excluding bool."""
+
+    _width = 64
+
+
+class EncryptedFloatField(_EncryptedField[float]):
+    """Finite binary64 float, preserving signed zero."""
+
+    _form_class = _EncryptedFloatFormField
+
+    def _prepare_plaintext(self, value: object) -> float:
+        if type(value) is not float:
+            raise TypeError("DCF encrypted float requires a float.")
+        return value
+
+    def _encode_payload(self, value: float, limit: int) -> bytes:
+        return encode_float(value, limit)
+
+    def _decode_payload(self, payload: bytes) -> float:
+        return decode_float(payload)
+
+
+class EncryptedDecimalField(_EncryptedField[Decimal]):
+    """Finite Decimal with exact sign, coefficient and exponent."""
+
+    _form_class = _EncryptedDecimalFormField
+
+    def __init__(
+        self,
+        verbose_name: str | None = None,
+        name: str | None = None,
+        *,
+        policy: str,
+        purpose: str,
+        max_digits: int,
+        decimal_places: int,
+        **kwargs: Any,
+    ) -> None:
+        self.max_digits = max_digits
+        self.decimal_places = decimal_places
+        self._check_precision()
+        super().__init__(verbose_name, name, policy=policy, purpose=purpose, **kwargs)
+
+    def _check_precision(self) -> None:
+        if (
+            type(self.max_digits) is not int
+            or type(self.decimal_places) is not int
+            or not 0 <= self.decimal_places <= self.max_digits
+            or self.max_digits == 0
+        ):
+            raise ConfigurationError("Invalid DCF encrypted Decimal precision.")
+
+    def _check_configuration(self) -> None:
+        super()._check_configuration()
+        self._check_precision()
+
+    def deconstruct(self) -> tuple[str | None, str, list[Any], dict[str, Any]]:
+        name, path, args, kwargs = super().deconstruct()
+        kwargs.update(max_digits=self.max_digits, decimal_places=self.decimal_places)
+        return name, path, args, kwargs
+
+    def _form_options(self) -> dict[str, Any]:
+        return {
+            "max_digits": self.max_digits,
+            "decimal_places": self.decimal_places,
+            # Avoid rounding/overflow in NumberInput's Decimal step synthesis.
+            "widget": forms.TextInput,
+        }
+
+    def _prepare_plaintext(self, value: object) -> Decimal:
+        if type(value) is not Decimal:
+            raise TypeError("DCF encrypted Decimal requires a Decimal.")
+        return value
+
+    def _encode_payload(self, value: Decimal, limit: int) -> bytes:
+        return encode_decimal(value, self.max_digits, self.decimal_places, limit)
+
+    def _decode_payload(self, payload: bytes) -> Decimal:
+        return decode_decimal(payload, self.max_digits, self.decimal_places)
