@@ -102,12 +102,22 @@ def _exercise(case):
                         "OPTIONS": {"connect_timeout": 5},
                     },
                 },
-                INSTALLED_APPS=[ContractApp("dcf_migration_vault_contract", sys.modules[__name__])],
+                INSTALLED_APPS=[
+                    ContractApp("dcf_migration_vault_contract", sys.modules[__name__]),
+                    "django_cryptic_fields.maintenance.apps.MaintenanceConfig",
+                ],
                 DEFAULT_AUTO_FIELD="django.db.models.AutoField",
                 DCF_FORCE_NIST_PQC_GUIDANCE=True,
                 DCF_FIELD_ENVELOPE_RESOLVER=lambda policy, purpose: adapters[(policy, purpose)],
             )
             django.setup()
+            from django_cryptic_fields.maintenance.inventory import (
+                InventoryLimits,
+                InventoryScope,
+                RouteCount,
+                scan_inventory,
+            )
+
             with db.connection.cursor() as cursor:
                 cursor.execute("SELECT current_database(), current_user, inet_server_port()")
                 if cursor.fetchone() != ("dcf_fields_ci", "dcf_fields_ci", 5432):
@@ -228,6 +238,32 @@ def _exercise(case):
                     case.assertEqual(pending.result(timeout=15), RowOutcome.CONFLICT)
                 case.assertIsNone(Record.objects.get(pk=racing.pk).secret)
                 case.assertIsNone(raw(racing.pk))
+
+                scope = (InventoryScope("dcf_migration_vault_contract.Record", "secret"),)
+                limits = InventoryLimits(batch_size=10, max_rows=10, rate_limit=100)
+                with override_settings(DCF_FIELD_BLIND_INDEX_RESOLVER=None):
+                    # An authentic stored Vault envelope (including the old blind
+                    # prefix) can be counted, independently of its logical route/version.
+                    observed = scan_inventory("default", scope, limits=limits)
+                    case.assertTrue(observed.complete)
+                    case.assertEqual(observed.unreadable_rows, 0)
+                    case.assertEqual(observed.scopes[0].null_rows, 1)
+                    case.assertEqual(
+                        observed.scopes[0].routes,
+                        (RouteCount("vault_transit:migration-vault:1", 1, 1, 1),),
+                    )
+                    case.assertIsNone(observed.ledger)  # optional schema not installed
+                    case.assertEqual(raw(clean.pk), migrated)
+
+                    # This strict CE fixture cannot approve a historical version.
+                    # Refusal must not masquerade as an empty inventory of v1.
+                    setup("transit/keys/migration/rotate")
+                    refused = scan_inventory("default", scope, limits=limits)
+                    case.assertFalse(refused.complete)
+                    case.assertEqual(refused.unreadable_rows, 1)
+                    case.assertEqual(refused.scopes[0].unavailable_rows, 1)
+                    case.assertEqual(refused.scopes[0].routes, ())
+                    case.assertEqual(raw(clean.pk), migrated)
             finally:
                 with db.connection.schema_editor() as editor:
                     editor.delete_model(Record)
@@ -237,4 +273,4 @@ def _exercise(case):
 
 if __name__ == "__main__":
     _exercise(unittest.TestCase())
-    print("Verified live PostgreSQL/Vault migration and concurrent-write refusal.")
+    print("Verified live PostgreSQL/Vault migration, concurrent-write refusal and inventory.")

@@ -72,6 +72,7 @@ jobs:
           timeout --kill-after=5s 120s "$py" -I tests/test_migration_row.py postgresql
           timeout --kill-after=5s 120s "$py" -I tests/test_migration_runner.py postgresql
           timeout --kill-after=5s 120s "$py" -I tests/test_migration_dispatch.py postgresql
+          timeout --kill-after=5s 120s "$py" -I tests/test_migration_inventory.py postgresql
       - name: Require actual Celery prefork recovery on PostgreSQL and Redis
         if: matrix.celery
         env:

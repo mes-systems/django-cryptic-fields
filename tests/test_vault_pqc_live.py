@@ -128,6 +128,7 @@ class DisposableVaultPQCTests(unittest.TestCase):
                         for path, capability in (
                             ("encrypt", "update"),
                             ("decrypt", "update"),
+                            ("rewrap", "update"),
                             ("keys", "read"),
                         )
                     )
@@ -165,7 +166,7 @@ class DisposableVaultPQCTests(unittest.TestCase):
                                 result.append(
                                     (path, [versions.get(row.get("key_version")) for row in rows])
                                 )
-                            elif path.startswith("transit/decrypt/"):
+                            elif path.startswith(("transit/decrypt/", "transit/rewrap/")):
                                 result.append((path, []))
                         return result
 
@@ -209,6 +210,8 @@ class DisposableVaultPQCTests(unittest.TestCase):
                         # CE has no authenticated historical-version algorithm endpoint, even with its read ACL.
                         with self.assertRaises(BackendUnavailableError):
                             permitted.decrypt(old)
+                        with self.assertRaises(BackendUnavailableError):
+                            permitted.rewrap(old, source_version=1, target_version=2)
                         with self.assertRaises(BackendUnavailableError):
                             refused.encrypt(b"never dispatch")
                         self.assertEqual(crypto_calls(), before)

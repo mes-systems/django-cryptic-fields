@@ -190,8 +190,8 @@ the default branch matches it.
   bytes before a guarded replacement; never reproduce this with `decrypt` plus
   an unguarded save or `update`. Do not invoke it inside a transaction, switch
   routes mid-job, or use a debug query cursor. Preserve independently keyed
-  blind prefixes; native Vault rewrap, authoritative retirement inventory and
-  RST-specific legacy conversion are separate features. Use
+  blind prefixes; same-route native Vault rewrap of DCF envelopes and
+  RST-specific legacy conversion are not part of this writer. Use
   the documented dry-run, status/resume, pause/cancel and bounded runner limits.
   A finished keyset scan is not evidence that a key can be retired.
 - Use E.1 for authorized background work only with the explicit `[celery]`
@@ -204,6 +204,23 @@ the default branch matches it.
   status for the durable ledger. The in-flight and pacing limits are
   PostgreSQL-local, not an external provider-wide quota or inventory.
   See README § **Optional background runner with Celery (E.1)**.
+- For E.2 inventory, run the documented `crypto_inventory` against explicitly
+  scoped fields and a canonical PostgreSQL alias. Treat only authenticated
+  counts as evidence, and check incomplete scans, unreadable values and
+  outstanding maintenance jobs/claims. A database snapshot is not a fleet fence
+  or a backup inventory. Hold the deployment-level fence and enumerate every
+  relevant scope independently, keep old read keys until live data and restore
+  obligations are cleared, and require explicit operator approval before
+  withdrawal or destruction. Never infer eligibility from a zero count alone.
+- Use `VaultTransitBackend.rewrap` or `rewrap_many` only for raw Transit
+  ciphertext from the same trusted named AES-256-GCM key and exact older/newer
+  native versions. Native rewrap does not return plaintext; it cannot establish
+  a DCF v1 envelope's authenticated inner route, policy, purpose or blind prefix.
+  Do not strip the envelope, reconstruct it around unchecked bytes or bypass
+  the migration writer. In strict PQC, missing historical version metadata
+  must refuse the operation; never relax the security flag to rewrap.
+  See README § **Inventory and operator-owned key lifecycle (E.2)** and
+  § **Native Transit rotation rewrap (explicit raw bytes)**.
 - Do not start a live backfill, change a live key policy, retire a key, or queue
   background operations without separate authorization and an accepted rollback
   plan. Report the exact version, supported path, test coverage, and any

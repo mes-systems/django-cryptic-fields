@@ -5,12 +5,19 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from itertools import islice
+from typing import Literal
 from uuid import uuid4
 
 from . import vault
 from ._bytes import base_bytes, is_bytes
 from ._vault_response import RETRYABLE_STATUSES, successful_section, unique_pairs
-from .errors import BackendUnavailableError, BatchFailureReason, BatchOperationError
+from .errors import (
+    BackendUnavailableError,
+    BatchFailureReason,
+    BatchOperationError,
+    ConfigurationError,
+)
 
 START = b'{"batch_input":['
 END = b"]}"
@@ -22,6 +29,8 @@ _PREFIX_BYTES = 32 + 1  # UUID.hex + ":"
 MAX_BATCH_ITEMS = 1024
 MAX_BATCH_BYTES = 1024 * 1024
 DETAIL_STATUSES = frozenset({200, 400, 500})
+_MAX_REWRAP_BYTES = 8 * MAX_BATCH_BYTES
+_Operation = Literal["encrypt", "decrypt", "rewrap"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,8 +39,12 @@ class VaultBatch:
     first: int
     count: int
     prefix: str = field(repr=False)
-    encrypt: bool
+    operation: _Operation
     key_version: int | None = None
+
+    @property
+    def encrypt(self) -> bool:
+        return self.operation == "encrypt"
 
     @property
     def indices(self) -> tuple[int, ...]:
@@ -52,13 +65,17 @@ class _Plan:
     values: tuple[bytes, ...] = field(repr=False)
     item_limit: int
     byte_limit: int
-    encrypt: bool
+    operation: _Operation
     prefix: str = field(repr=False)
     key_version: int | None
 
+    @property
+    def encrypt(self) -> bool:
+        return self.operation == "encrypt"
+
     def __iter__(self) -> Iterator[VaultBatch]:
         item_field = _PLAINTEXT if self.encrypt else _CIPHERTEXT
-        end = _row_end(self.encrypt, self.key_version)
+        end = _row_end(self.operation, self.key_version)
         rows: list[bytes] = []
         size = len(START) + len(END)
         for index, value in enumerate(self.values):
@@ -73,7 +90,7 @@ class _Plan:
                     index - len(rows),
                     len(rows),
                     self.prefix,
-                    self.encrypt,
+                    self.operation,
                     self.key_version,
                 )
                 rows = []
@@ -86,21 +103,25 @@ class _Plan:
                 len(self.values) - len(rows),
                 len(rows),
                 self.prefix,
-                self.encrypt,
+                self.operation,
                 self.key_version,
             )
 
 
-def snapshot(values: Sequence[bytes]) -> tuple[bytes, ...]:
+def _require_sequence(values: Sequence[bytes]) -> None:
     if isinstance(values, (bytes, bytearray, memoryview, str)) or not isinstance(values, Sequence):
         raise TypeError("Batch input must be a sequence of bytes.")
+
+
+def snapshot(values: Sequence[bytes]) -> tuple[bytes, ...]:
+    _require_sequence(values)
     return tuple(values)
 
 
-def _row_end(encrypt: bool, key_version: int | None) -> bytes:
+def _row_end(operation: _Operation, key_version: int | None) -> bytes:
     if key_version is None:
         return _ROW_END
-    if not encrypt or type(key_version) is not int or not 1 <= key_version <= 2**31 - 1:
+    if operation == "decrypt" or type(key_version) is not int or not 1 <= key_version <= 2**31 - 1:
         raise BackendUnavailableError("Invalid pinned Transit key version.")
     return b'","key_version":' + str(key_version).encode("ascii") + b"}"
 
@@ -108,14 +129,18 @@ def _row_end(encrypt: bool, key_version: int | None) -> bytes:
 def preflight(
     values: tuple[bytes, ...], byte_limit: int, encrypt: bool, key_version: int | None = None
 ) -> None:
-    """Check all rows before dispatch, without constructing bodies or consuming a UUID.
+    _preflight(values, byte_limit, "encrypt" if encrypt else "decrypt", key_version)
 
-    The item count limits each *chunk*, not the input group. Once each single
-    row fits, the serializer can always split at a row boundary.
-    """
+
+def _preflight(
+    values: tuple[bytes, ...], byte_limit: int, operation: _Operation, key_version: int | None
+) -> None:
+    """Check every single-row wire size and format before dispatch."""
+    encrypt = operation == "encrypt"
     item_field = _PLAINTEXT if encrypt else _CIPHERTEXT
     framing = (
-        len(START + item_field + _REFERENCE + _row_end(encrypt, key_version) + END) + _PREFIX_BYTES
+        len(START + item_field + _REFERENCE + _row_end(operation, key_version) + END)
+        + _PREFIX_BYTES
     )
     for index, value in enumerate(values):
         if not is_bytes(value):
@@ -137,12 +162,57 @@ def plan(
     encrypt: bool,
     key_version: int | None = None,
 ) -> _Plan:
-    frozen = snapshot(values)
-    preflight(frozen, byte_limit, encrypt, key_version)
+    return _plan(
+        snapshot(values), item_limit, byte_limit, "encrypt" if encrypt else "decrypt", key_version
+    )
+
+
+def _plan(
+    values: tuple[bytes, ...],
+    item_limit: int,
+    byte_limit: int,
+    operation: _Operation,
+    key_version: int | None,
+) -> _Plan:
+    _preflight(values, byte_limit, operation, key_version)
     # Normalize only after whole-input size/format admission, so subclass
     # overrides cannot alter row bytes or the measured wire budget.
-    frozen = tuple(base_bytes(value) for value in frozen)
-    return _Plan(frozen, item_limit, byte_limit, encrypt, uuid4().hex + ":", key_version)
+    frozen = tuple(base_bytes(value) for value in values)
+    return _Plan(frozen, item_limit, byte_limit, operation, uuid4().hex + ":", key_version)
+
+
+def rewrap_plan(
+    values: Sequence[bytes], item_limit: int, byte_limit: int, source: int, target: int
+) -> _Plan:
+    from ._vault_pqc import ciphertext_version
+
+    if type(source) is not int or type(target) is not int or not 1 <= source < target <= 2**31 - 1:
+        raise ConfigurationError("Invalid source and target Transit rewrap versions.")
+
+    _require_sequence(values)
+    pending = []
+    total = 0
+    # Each call carries at most 1024 values / 8 MiB of native ciphertext,
+    # separate from the per-request item and encoded JSON limits.
+    for index, value in enumerate(islice(values, MAX_BATCH_ITEMS + 1)):
+        if index == MAX_BATCH_ITEMS:
+            raise BatchOperationError((), reason=BatchFailureReason.OPERATION_FAILED)
+        if not is_bytes(value):
+            raise TypeError("Every batch item must be bytes.")
+        total += bytes.__len__(value)
+        if total > _MAX_REWRAP_BYTES:
+            raise BatchOperationError((), reason=BatchFailureReason.OPERATION_FAILED)
+        pending.append(value)
+
+    frozen = _plan(tuple(pending), item_limit, byte_limit, "rewrap", target)
+    for index, value in enumerate(frozen.values):
+        try:
+            if ciphertext_version(value) == source:
+                continue
+        except BackendUnavailableError:
+            pass
+        raise BatchOperationError((index,), reason=BatchFailureReason.INVALID_CIPHERTEXT)
+    return frozen
 
 
 def parse(batch: VaultBatch, status: int, raw: bytes) -> list[bytes]:
@@ -157,7 +227,9 @@ def parse(batch: VaultBatch, status: int, raw: bytes) -> list[bytes]:
             payload = (
                 successful_section(envelope, "data") if status == 200 else envelope.get("data")
             )
-            if isinstance(payload, dict):
+            if isinstance(payload, dict) and (
+                batch.operation != "rewrap" or "plaintext" not in payload
+            ):
                 reply = payload.get("batch_results")
     except (ValueError, RecursionError):
         pass
@@ -171,13 +243,14 @@ def parse(batch: VaultBatch, status: int, raw: bytes) -> list[bytes]:
 
     indices = batch.indices
     expected = {f"{batch.prefix}{i}": i for i in indices}
-    output_field = "ciphertext" if batch.encrypt else "plaintext"
+    ciphertext_result = batch.operation != "decrypt"
+    output_field = "ciphertext" if ciphertext_result else "plaintext"
     values = []
     failed: list[int] = []
     seen: set[int] = set()
     end = batch.first - 1
     for row in reply:
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or (batch.operation == "rewrap" and "plaintext" in row):
             raise batch.fail(BatchFailureReason.INVALID_RESULT)
         ref = row.get("reference")
         index = expected.get(ref) if isinstance(ref, str) else None
@@ -205,7 +278,7 @@ def parse(batch: VaultBatch, status: int, raw: bytes) -> list[bytes]:
                 require_ciphertext_version(wire_value, batch.key_version, row.get("key_version"))
             value = (
                 vault._encrypt_output(wire_value)
-                if batch.encrypt
+                if ciphertext_result
                 else vault._decrypt_output(wire_value)
             )
         except BackendUnavailableError:

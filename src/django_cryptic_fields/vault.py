@@ -684,6 +684,60 @@ class VaultTransitBackend:
         VaultTransitBackend._require_current_policy(self)
         return self._many(ciphertexts, False)
 
+    def rewrap(self, ciphertext: bytes, *, source_version: int, target_version: int) -> bytes:
+        """Upgrade one raw native Transit token using a single-item rewrap batch."""
+        try:
+            return self.rewrap_many(
+                (ciphertext,), source_version=source_version, target_version=target_version
+            )[0]
+        except BatchOperationError as exc:
+            reason = exc.reason
+        if reason is BatchFailureReason.INVALID_CIPHERTEXT:
+            raise InvalidCiphertextError("Invalid source Transit ciphertext.")
+        if reason is BatchFailureReason.RETRYABLE_TRANSPORT:
+            raise RetryableTransportError("Vault rewrap temporarily unavailable.")
+        raise BackendUnavailableError("Vault rewrap could not be completed.")
+
+    def rewrap_many(
+        self, ciphertexts: Sequence[bytes], *, source_version: int, target_version: int
+    ) -> list[bytes]:
+        """Upgrade bounded raw tokens in the same provisioned AES-256-GCM key.
+
+        Both versions are native Transit versions, not DCF envelope routes.
+        The source must be older than the target. The target must be latest at
+        metadata approval; every request and response pins it explicitly.
+        Nonempty input uses a dedicated rewrap/metadata ACL. No plaintext,
+        derived/convergent key, context, AAD or padding API is provided.
+        This returns no partial results, and it does not rotate or retire keys.
+        """
+        from ._vault_batch import rewrap_plan
+
+        profile, mount, key = self._profile, self._mount, self._key
+        if (
+            type(self) is not VaultTransitBackend
+            or type(profile) is not VaultProfile
+            or any(type(name) is not str or not _SEGMENT.fullmatch(name) for name in (mount, key))
+        ):
+            raise ConfigurationError("Native rewrap requires a built-in Vault backend and profile.")
+        VaultProfile._require_current_policy(profile)
+        frozen = rewrap_plan(
+            ciphertexts,
+            self._max_batch_items,
+            self._max_batch_bytes,
+            source_version,
+            target_version,
+        )
+        result: list[bytes] = []
+        if not frozen.values:
+            return result
+        with _batch_connection_errors(), _borrow_connection(profile) as (client, borrowed):
+            borrowed.check()
+            client.approve_rewrap(mount, key, source_version, target_version)
+            for batch in frozen:
+                borrowed.check()
+                result.extend(client.batch(mount, key, batch))
+        return result
+
     async def aencrypt_many(self, plaintexts: Sequence[bytes]) -> list[bytes]:
         VaultTransitBackend._require_current_policy(self)
         return await self._amany(plaintexts, True)
